@@ -247,14 +247,49 @@ def section_readiness(pre_state: Dict, post_state: Optional[Dict]) -> Tuple[str,
 # --------------------------------------------------------------------------- #
 # Section: snapshot capture status
 # --------------------------------------------------------------------------- #
-def snapshot_size(entry: Any) -> str:
+# Route-table areas whose raw data is left out of the report once they exceed
+# RAW_DATA_MAX_ENTRIES entries. Full route tables from many firewalls make the
+# HTML file very large and can hang the browser. The data stays in the JSON
+# files, and the comparison results are still shown.
+ROUTE_TABLE_AREAS = ("routes", "fib_routes", "are_routes", "are_fib_routes")
+# ARE snapshots are nested per logical router: {lr_name: {route: ...}}.
+NESTED_ROUTE_AREAS = ("are_routes", "are_fib_routes")
+RAW_DATA_MAX_ENTRIES = 100  # overridable with --raw-max-entries
+
+
+def snapshot_entry_count(area: str, snap: Any) -> Optional[int]:
+    """Number of entries in a snapshot. For ARE areas this counts the routes
+    across all logical routers, not the number of logical routers."""
+    if not isinstance(snap, (dict, list)):
+        return None
+    if area in NESTED_ROUTE_AREAS and isinstance(snap, dict) and snap and all(
+        isinstance(v, (dict, list)) for v in snap.values()
+    ):
+        return sum(len(v) for v in snap.values())
+    return len(snap)
+
+
+def snapshot_size(entry: Any, area: str = "") -> str:
     if isinstance(entry, dict):
         snap = entry.get("snapshot")
-        if isinstance(snap, (dict, list)):
-            return f"{len(snap)} entries"
+        count = snapshot_entry_count(area, snap)
+        if count is not None:
+            return f"{count} entries"
         if snap is None:
             return "no data"
     return ""
+
+
+def raw_snapshot_block(area: str, snap: Any, label: str) -> str:
+    """Raw-data block for one captured snapshot. Route tables over
+    RAW_DATA_MAX_ENTRIES entries are replaced by a short note."""
+    count = snapshot_entry_count(area, snap)
+    if area in ROUTE_TABLE_AREAS and count is not None and count > RAW_DATA_MAX_ENTRIES:
+        return muted(
+            f"{label}: {count} entries - raw data not included because the route table "
+            f"exceeds {RAW_DATA_MAX_ENTRIES} entries. See the JSON file for the full table."
+        )
+    return json_block(snap, label)
 
 
 # Snapshot areas tied to one routing engine. A firewall runs either the legacy
@@ -297,6 +332,9 @@ def capture_status(area: str, entry: Any, snap: Dict[str, Any]) -> str:
     if not isinstance(entry, dict):
         return CAPTURE_FAILED
     if str(entry.get("status", "")).upper() == "SKIPPED":
+        # Routing areas of the engine not in use are skipped on purpose.
+        if str(entry.get("reason") or "").lower().startswith("not applicable"):
+            return NOT_APPLICABLE
         return SKIP
     if is_captured(entry):
         return CAPTURED
@@ -325,9 +363,9 @@ def section_capture(pre_state: Dict, post_state: Optional[Dict]) -> Tuple[str, L
         post_s = capture_status(n, q, post)
         overall = rollup([pre_s, post_s]) if has_post else pre_s
 
-        extra = f'<span class="lbl">Pre</span>{badge(pre_s)}<span class="cnt">{esc(snapshot_size(p))}</span>'
+        extra = f'<span class="lbl">Pre</span>{badge(pre_s)}<span class="cnt">{esc(snapshot_size(p, n))}</span>'
         if has_post:
-            extra += f'<span class="lbl">Post</span>{badge(post_s)}<span class="cnt">{esc(snapshot_size(q))}</span>'
+            extra += f'<span class="lbl">Post</span>{badge(post_s)}<span class="cnt">{esc(snapshot_size(q, n))}</span>'
 
         rows = []
         for label, entry, st, snap in (("Pre-check", p, pre_s, pre), ("Post-check", q, post_s, post)):
@@ -345,11 +383,11 @@ def section_capture(pre_state: Dict, post_state: Optional[Dict]) -> Tuple[str, L
                     detail += f'<p class="muted">Device response: {esc(reason)}</p>'
             else:
                 detail = fmt_value(reason) if reason else muted("No data returned.")
-            rows.append([esc(label), badge(st), detail, esc(snapshot_size(entry))])
+            rows.append([esc(label), badge(st), detail, esc(snapshot_size(entry, n))])
         body = table(["Run", "Capture result", "Detail", "Entries"], rows)
         for label, entry in (("Pre-check captured data", p), ("Post-check captured data", q)):
             if isinstance(entry, dict) and entry.get("snapshot") is not None:
-                body += json_block(entry["snapshot"], label)
+                body += raw_snapshot_block(n, entry["snapshot"], label)
         items.append(details(n, overall, body, extra=extra, top_level=True))
         statuses.append(overall)
     return "".join(items), statuses
@@ -634,6 +672,16 @@ def load_device(prefix: str, pre: str, post: Optional[str], comp: Optional[str])
     dev.comparison, err = try_load(comp)
     if err:
         dev.load_errors.append(err)
+
+    # Pre and post must come from the same JSON schema version.
+    if dev.pre_state is not None and dev.post_state is not None:
+        pre_v = (dev.pre_state.get("metadata") or {}).get("schema_version")
+        post_v = (dev.post_state.get("metadata") or {}).get("schema_version")
+        if pre_v != post_v:
+            dev.load_errors.append(
+                f"Schema version mismatch: pre-check {pre_v or '<missing>'}, "
+                f"post-check {post_v or '<missing>'} - results are not comparable."
+            )
 
     if dev.pre_state is not None:
         pre_s, post_s, comp_d = dev.pre_state, dev.post_state, dev.comparison
@@ -1033,6 +1081,7 @@ def write_report(title_key: str, devices: List[Device], out: str, theme: str = "
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    global RAW_DATA_MAX_ENTRIES
     parser = argparse.ArgumentParser(
         description="Render pre/post upgrade check JSON as a combined HTML report per change record."
     )
@@ -1055,11 +1104,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         "Viewers can still switch with the Theme selector; their choice is remembered by the browser.",
     )
     parser.add_argument(
+        "--raw-max-entries",
+        type=int,
+        default=RAW_DATA_MAX_ENTRIES,
+        metavar="N",
+        help="Leave out the raw data of route tables (routes, fib_routes, are_routes, "
+        f"are_fib_routes) with more than N entries (default: {RAW_DATA_MAX_ENTRIES}).",
+    )
+    parser.add_argument(
         "-o", "--output",
         help="Output HTML path. Only honoured when exactly one report is produced "
         "(default: <change_record>_report.html in --dir).",
     )
     args = parser.parse_args(argv)
+    RAW_DATA_MAX_ENTRIES = max(0, args.raw_max_entries)
 
     # ---- Explicit single-device mode -------------------------------------
     if args.pre:

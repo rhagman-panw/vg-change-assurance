@@ -72,15 +72,17 @@ import logging
 import os
 import sys
 import traceback
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 import datetime as dt
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 # --------------------------------------------------------------------------- #
 # Third-party imports (pan-os-python / panos-upgrade-assurance)
 # --------------------------------------------------------------------------- #
 try:
     from panos.firewall import Firewall
+    from panos.device import SystemSettings
     from panos.errors import (
         PanXapiError,
         PanConnectionTimeout,
@@ -128,6 +130,40 @@ STATIC_INVENTORY: List[str] = [
 ]
 
 DEFAULT_CSV_NAME = "devices.csv"
+
+# --------------------------------------------------------------------------- #
+# JSON output schema version
+#
+# Written to metadata.schema_version in every pre/post/comparison file. A
+# post-check only runs against a pre-check written with the SAME schema
+# version, so data captured by an older script layout is never compared with
+# data captured by the current one. Bump this whenever the structure or the
+# meaning of the captured data changes.
+# --------------------------------------------------------------------------- #
+SCHEMA_VERSION = "2"
+
+# --------------------------------------------------------------------------- #
+# Routing engine detection
+#
+# A firewall runs either the legacy routing engine or the Advanced Routing
+# Engine (ARE), never both. The snapshot areas of the engine that is NOT in
+# use cannot be captured (e.g. "show advanced-routing route" returns plain
+# text instead of JSON on a legacy device, which makes panos-upgrade-assurance
+# fail with "'str' object has no attribute 'get'"), so only the areas of the
+# active engine are captured.
+# --------------------------------------------------------------------------- #
+ROUTING_MODE_ADVANCED = "advanced"
+ROUTING_MODE_LEGACY = "legacy"
+ROUTING_MODE_UNKNOWN = "unknown"
+
+LEGACY_ROUTING_AREAS = ("routes", "fib_routes", "bgp_peers")
+ARE_ROUTING_AREAS = ("are_routes", "are_fib_routes")
+
+ADVANCED_ROUTING_XPATH = (
+    "/config/devices/entry[@name='localhost.localdomain']"
+    "/deviceconfig/setting/general/advance-routing"
+)
+ADVANCED_ROUTING_PROBE_CMD = "<show><advanced-routing><route></route></advanced-routing></show>"
 
 
 # --------------------------------------------------------------------------- #
@@ -417,6 +453,96 @@ def connect_firewall(host: str, creds: DeviceCredentials) -> Firewall:
 
 
 # --------------------------------------------------------------------------- #
+# Routing engine detection
+# --------------------------------------------------------------------------- #
+def detect_routing_mode(fw: Firewall) -> Tuple[str, str]:
+    """Return ``(routing_mode, reason)`` for *fw*.
+
+    1. Running config: ``deviceconfig/setting/general/advance-routing`` set to
+       ``yes`` means Advanced Routing is active (it only takes effect after a
+       commit + reboot, which is why the *running* config is read).
+    2. Otherwise (not set locally, e.g. pushed from a Panorama template, or
+       the config query failed) probe ``show advanced-routing route``: on an
+       ARE device the result is JSON, on a legacy device it is plain text or
+       the command is rejected.
+
+    Returns ``ROUTING_MODE_UNKNOWN`` if neither method gives an answer, in
+    which case both routing families are captured (previous behaviour).
+    """
+    try:
+        fw.xapi.show(xpath=ADVANCED_ROUTING_XPATH)
+        root = fw.xapi.element_root
+        node = root.find(".//advance-routing") if root is not None else None
+        if node is not None and (node.text or "").strip().lower() == "yes":
+            return ROUTING_MODE_ADVANCED, "running config: advance-routing = yes"
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[%s] advance-routing config lookup failed: %s", fw.hostname, exc)
+
+    try:
+        resp = fw.op(ADVANCED_ROUTING_PROBE_CMD, cmd_xml=False, xml=True)
+    except PanXapiError as exc:
+        return ROUTING_MODE_LEGACY, f"'show advanced-routing route' rejected: {exc}"
+    except Exception as exc:  # noqa: BLE001
+        return ROUTING_MODE_UNKNOWN, f"advanced-routing probe failed: {exc}"
+
+    text = resp.decode("utf-8", "replace") if isinstance(resp, bytes) else str(resp)
+    try:
+        result = ET.fromstring(text).find("./result")
+        body = "".join(result.itertext()).strip() if result is not None else ""
+    except ET.ParseError as exc:
+        return ROUTING_MODE_UNKNOWN, f"advanced-routing probe returned unparsable XML: {exc}"
+
+    try:
+        if isinstance(json.loads(body), dict):
+            return ROUTING_MODE_ADVANCED, "'show advanced-routing route' returned JSON"
+    except ValueError:
+        pass
+    return (
+        ROUTING_MODE_LEGACY,
+        f"'show advanced-routing route' returned non-JSON output ({body[:80]!r})",
+    )
+
+
+def snapshot_area_name(entry: Union[str, Dict[str, Any]]) -> Optional[str]:
+    """Area name of a SNAPSHOT_STATE_AREAS entry ("routes" or {"routes": {...}})."""
+    if isinstance(entry, dict):
+        return next(iter(entry)) if len(entry) == 1 else None
+    return entry if isinstance(entry, str) else None
+
+
+def select_snapshot_areas(
+    routing_mode: str,
+) -> Tuple[List[Union[str, Dict[str, Any]]], Dict[str, Dict[str, Any]]]:
+    """Split SNAPSHOT_STATE_AREAS into (areas to capture, skipped areas).
+
+    Skipped areas are returned as SnapResult-shaped dicts with status
+    ``SKIPPED`` so they show up in the JSON / HTML report as not applicable
+    instead of as capture failures.
+    """
+    if routing_mode == ROUTING_MODE_ADVANCED:
+        excluded, engine = LEGACY_ROUTING_AREAS, "Advanced Routing"
+    elif routing_mode == ROUTING_MODE_LEGACY:
+        excluded, engine = ARE_ROUTING_AREAS, "the legacy routing engine"
+    else:
+        return list(SNAPSHOT_STATE_AREAS), {}
+
+    selected: List[Union[str, Dict[str, Any]]] = []
+    skipped: Dict[str, Dict[str, Any]] = {}
+    for entry in SNAPSHOT_STATE_AREAS:
+        name = snapshot_area_name(entry)
+        if name is not None and name in excluded:
+            skipped[name] = {
+                "state": True,
+                "status": "SKIPPED",
+                "snapshot": None,
+                "reason": f"Not applicable - the device is running {engine}.",
+            }
+        else:
+            selected.append(entry)
+    return selected, skipped
+
+
+# --------------------------------------------------------------------------- #
 # Data collection
 # --------------------------------------------------------------------------- #
 def run_custom_op_checks(fw: Firewall) -> Dict[str, Any]:
@@ -487,15 +613,48 @@ def run_readiness_checks_isolated(
     return results
 
 
+def get_management_ip(fw: Firewall) -> Optional[str]:
+    """Return the firewall's management IP address from its device config,
+    read via ``panos.device.SystemSettings`` (deviceconfig/system/ip-address).
+
+    Returns None if the setting is not present (e.g. the management interface
+    uses DHCP) or the lookup fails - the IP is informational only, so a
+    failure here must not abort the run.
+    """
+    system_settings = SystemSettings()
+    fw.add(system_settings)
+    try:
+        system_settings.refresh()
+        ip_address = system_settings.ip_address
+        if not ip_address:
+            logger.warning(
+                "[%s] No static management IP in SystemSettings (DHCP management?).",
+                fw.hostname,
+            )
+        return ip_address or None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[%s] Could not read management IP via SystemSettings: %s", fw.hostname, exc)
+        return None
+    finally:
+        # Don't leave the helper object attached to the Firewall tree.
+        fw.remove(system_settings)
+
+
 def collect_state(fw: Firewall, proxy: FirewallProxy, check_executor: CheckFirewall) -> Dict[str, Any]:
     """Run readiness checks + native snapshots + custom op checks and
     assemble a single combined state dictionary."""
 
+    routing_mode, routing_reason = detect_routing_mode(fw)
+    logger.info("[%s] Routing mode: %s (%s)", fw.hostname, routing_mode, routing_reason)
+
     state: Dict[str, Any] = {
         "metadata": {
+            "schema_version": SCHEMA_VERSION,
             "hostname": fw.hostname,
-            "ip_address": fw.ip
+            "ip_address": get_management_ip(fw),
             "timestamp": dt.datetime.now(dt.timezone.utc).isoformat() + "Z",
+            "routing_mode": routing_mode,
+            "routing_mode_reason": routing_reason,
         }
     }
 
@@ -506,12 +665,32 @@ def collect_state(fw: Firewall, proxy: FirewallProxy, check_executor: CheckFirew
     state["readiness_checks"] = run_readiness_checks_isolated(check_executor, fw.hostname)
 
     # --- Native state snapshots (routing table, ARP table, sessions, etc.) -
+    # Only the routing areas of the engine in use are captured.
+    areas, skipped_areas = select_snapshot_areas(routing_mode)
+    if skipped_areas:
+        logger.info(
+            "[%s] Skipping snapshot areas not used by %s routing: %s",
+            fw.hostname, routing_mode, ", ".join(skipped_areas),
+        )
     try:
         logger.info("[%s] Capturing state snapshot...", fw.hostname)
-        snapshot_results = check_executor.run_snapshots(
-            snapshots_config=SNAPSHOT_STATE_AREAS
+        # An empty config means "capture everything" to run_snapshots().
+        snapshot_results = (
+            check_executor.run_snapshots(snapshots_config=areas) if areas else {}
         )
-        state["state_snapshot"] = snapshot_results
+        # Re-assemble in SNAPSHOT_STATE_AREAS order, including skipped areas.
+        ordered: Dict[str, Any] = {}
+        for entry in SNAPSHOT_STATE_AREAS:
+            name = snapshot_area_name(entry)
+            if name is None:
+                continue
+            if name in skipped_areas:
+                ordered[name] = skipped_areas[name]
+            elif name in snapshot_results:
+                ordered[name] = snapshot_results[name]
+        for name, value in snapshot_results.items():
+            ordered.setdefault(name, value)
+        state["state_snapshot"] = ordered
     except Exception as exc:  # noqa: BLE001
         logger.error("[%s] State snapshot failed: %s", fw.hostname, exc)
         state["state_snapshot"] = {"error": str(exc)}
@@ -535,6 +714,16 @@ def save_json(data: Dict[str, Any], path: str) -> None:
 def load_json(path: str) -> Dict[str, Any]:
     with open(path, "r", encoding="utf-8") as fh:
         return json.load(fh)
+
+
+def schema_version_of(state: Any) -> Optional[str]:
+    """Return metadata.schema_version of a saved state, or None if absent
+    (files written before schema versioning was introduced)."""
+    if not isinstance(state, dict):
+        return None
+    meta = state.get("metadata")
+    version = meta.get("schema_version") if isinstance(meta, dict) else None
+    return str(version) if version is not None else None
 
 
 # --------------------------------------------------------------------------- #
@@ -645,6 +834,11 @@ def compare_states(pre_state: Dict[str, Any], post_state: Dict[str, Any]) -> Dic
     diff for readiness checks and custom op-command output."""
 
     comparison: Dict[str, Any] = {
+        "metadata": {
+            "schema_version": SCHEMA_VERSION,
+            "pre_routing_mode": pre_state.get("metadata", {}).get("routing_mode"),
+            "post_routing_mode": post_state.get("metadata", {}).get("routing_mode"),
+        },
         "timestamp": dt.datetime.now(dt.timezone.utc).isoformat() + "Z",
         # Record what was excluded so the report is auditable.
         "ignored_keys": {
@@ -834,12 +1028,35 @@ def process_device(host: str, creds: DeviceCredentials, change_record: str) -> D
                 pre_path,
             )
             result.phase = "post"
+
+            # Refuse to compare against a pre-check written by a different
+            # (e.g. older) version of this script - checked BEFORE collecting
+            # so no post-check file is written for an incompatible pair.
+            pre_state = load_json(pre_path)
+            pre_version = schema_version_of(pre_state)
+            if pre_version != SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"Pre-check file '{pre_path}' has schema_version "
+                    f"{pre_version or '<missing>'}, but this script writes "
+                    f"schema_version {SCHEMA_VERSION}. Pre and post checks must "
+                    f"use the same schema version - move/delete the old "
+                    f"pre-check file and run the pre-check again."
+                )
+
             post_state = collect_state(fw, proxy, check_executor)
             post_path = f"{file_prefix}_post_check.json"
             save_json(post_state, post_path)
             result.post_file = post_path
 
-            pre_state = load_json(pre_path)
+            pre_mode = pre_state.get("metadata", {}).get("routing_mode")
+            post_mode = post_state["metadata"].get("routing_mode")
+            if pre_mode != post_mode:
+                logger.warning(
+                    "[%s] Routing mode changed between pre (%s) and post (%s); "
+                    "routing areas will not be comparable.",
+                    hostname, pre_mode, post_mode,
+                )
+
             comparison = compare_states(pre_state, post_state)
             comparison_path = f"{file_prefix}_comparison.json"
             save_json(comparison, comparison_path)
