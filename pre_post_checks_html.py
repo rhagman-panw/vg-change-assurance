@@ -71,6 +71,7 @@ import json
 import logging
 import os
 import sys
+import time
 import traceback
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -433,23 +434,67 @@ def collect_change_record(cli_value: Optional[str] = None) -> str:
 # --------------------------------------------------------------------------- #
 # Connection handling
 # --------------------------------------------------------------------------- #
-def connect_firewall(host: str, creds: DeviceCredentials) -> Firewall:
-    """Establish an authenticated connection to a single firewall."""
-    logger.info("Connecting to %s ...", host)
-    try:
-        fw = Firewall(host, creds.username, creds.password)
-        # Force a lightweight API call to validate connectivity/auth early.
-        fw.refresh_system_info()
-        logger.info("Connected to %s (hostname reported: %s)", host, fw.hostname)
-        return fw
-    except PanConnectionTimeout as exc:
-        raise ConnectionError(f"Connection to {host} timed out: {exc}") from exc
-    except PanURLError as exc:
-        raise ConnectionError(f"Unable to reach {host}: {exc}") from exc
-    except PanXapiError as exc:
-        raise PermissionError(f"Authentication/API error for {host}: {exc}") from exc
-    except Exception as exc:  # noqa: BLE001 - surface any unexpected error
-        raise RuntimeError(f"Unexpected error connecting to {host}: {exc}") from exc
+# Retries after the first failed attempt (2 retries = 3 attempts in total) and
+# the wait between attempts. Both can be overridden on the command line.
+DEFAULT_CONNECT_RETRIES = 2
+DEFAULT_RETRY_DELAY_SECONDS = 10
+
+
+class FirewallUnreachableError(ConnectionError):
+    """The firewall did not respond to any connection attempt.
+
+    Raised only by connect_firewall(), so a network error later in the run
+    (while collecting data) is not reported as an unreachable firewall.
+    """
+
+
+def connect_firewall(
+    host: str,
+    creds: DeviceCredentials,
+    retries: int = DEFAULT_CONNECT_RETRIES,
+    retry_delay: float = DEFAULT_RETRY_DELAY_SECONDS,
+) -> Firewall:
+    """Establish an authenticated connection to a single firewall.
+
+    Only "no response" errors are retried: timeouts, unreachable host,
+    connection refused or reset (e.g. a firewall that is still rebooting
+    after an upgrade). Authentication/API errors are NOT retried - repeating
+    bad credentials can lock the admin account.
+
+    Raises FirewallUnreachableError once every attempt has failed.
+    """
+    attempts = max(0, retries) + 1
+    last_error = ""
+
+    for attempt in range(1, attempts + 1):
+        logger.info("Connecting to %s (attempt %d/%d) ...", host, attempt, attempts)
+        try:
+            fw = Firewall(host, creds.username, creds.password)
+            # Force a lightweight API call to validate connectivity/auth early.
+            fw.refresh_system_info()
+            logger.info("Connected to %s (hostname reported: %s)", host, fw.hostname)
+            return fw
+        except PanConnectionTimeout as exc:
+            last_error = f"connection timed out: {exc}"
+        except PanURLError as exc:  # subclass of PanXapiError - must come first
+            last_error = f"unable to reach host: {exc}"
+        except PanXapiError as exc:
+            raise PermissionError(f"Authentication/API error for {host}: {exc}") from exc
+        except OSError as exc:  # socket timeout / connection reset outside pan-os-python
+            last_error = f"network error: {exc}"
+        except Exception as exc:  # noqa: BLE001 - surface any unexpected error
+            raise RuntimeError(f"Unexpected error connecting to {host}: {exc}") from exc
+
+        if attempt < attempts:
+            logger.warning(
+                "[%s] Connection attempt %d/%d failed (%s). Retrying in %gs...",
+                host, attempt, attempts, last_error, retry_delay,
+            )
+            time.sleep(retry_delay)
+
+    raise FirewallUnreachableError(
+        f"No response from {host} after {attempts} attempt(s) - last error: {last_error}"
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -972,7 +1017,13 @@ def summarize_comparison(comparison: Dict[str, Any]) -> Dict[str, Any]:
 # --------------------------------------------------------------------------- #
 # Per-device orchestration
 # --------------------------------------------------------------------------- #
-def process_device(host: str, creds: DeviceCredentials, change_record: str) -> DeviceResult:
+def process_device(
+    host: str,
+    creds: DeviceCredentials,
+    change_record: str,
+    connect_retries: int = DEFAULT_CONNECT_RETRIES,
+    retry_delay: float = DEFAULT_RETRY_DELAY_SECONDS,
+) -> DeviceResult:
     """Connect to *host*, run pre- or post-upgrade checks, and persist results.
 
     Output filenames follow the pattern:
@@ -984,7 +1035,7 @@ def process_device(host: str, creds: DeviceCredentials, change_record: str) -> D
     """
     result = DeviceResult(host=host, change_record=change_record)
     try:
-        fw = connect_firewall(host, creds)
+        fw = connect_firewall(host, creds, retries=connect_retries, retry_delay=retry_delay)
         hostname = fw.hostname or host
 
         # Build the shared file prefix from the change record + device hostname.
@@ -1073,6 +1124,13 @@ def process_device(host: str, creds: DeviceCredentials, change_record: str) -> D
                 "[%s] Full comparison detail saved to '%s'.", hostname, comparison_path
             )
 
+    except FirewallUnreachableError as exc:
+        result.phase = "unreachable"
+        result.success = False
+        result.error = str(exc)
+        logger.error(
+            "[%s] CONNECTION FAILED - %s. Skipping to the next firewall.", host, exc
+        )
     except (ConnectionError, PermissionError, RuntimeError) as exc:
         result.phase = "failed"
         result.success = False
@@ -1149,7 +1207,30 @@ def parse_args() -> argparse.Namespace:
         default="auto",
         help="Default theme for the generated HTML report (default: auto).",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--connect-retries",
+        type=int,
+        default=DEFAULT_CONNECT_RETRIES,
+        metavar="N",
+        help=(
+            "Times to retry a firewall that does not respond before moving to the "
+            f"next one (default: {DEFAULT_CONNECT_RETRIES}, i.e. "
+            f"{DEFAULT_CONNECT_RETRIES + 1} attempts). Authentication errors are not retried."
+        ),
+    )
+    parser.add_argument(
+        "--retry-delay",
+        type=float,
+        default=DEFAULT_RETRY_DELAY_SECONDS,
+        metavar="SECONDS",
+        help=f"Seconds to wait between connection attempts (default: {DEFAULT_RETRY_DELAY_SECONDS}).",
+    )
+    args = parser.parse_args()
+    if args.connect_retries < 0:
+        parser.error("--connect-retries must be 0 or greater.")
+    if args.retry_delay < 0:
+        parser.error("--retry-delay must be 0 or greater.")
+    return args
 
 
 def main() -> None:
@@ -1171,7 +1252,15 @@ def main() -> None:
 
     results: List[DeviceResult] = []
     for host in inventory:
-        results.append(process_device(host, creds, change_record))
+        results.append(
+            process_device(
+                host,
+                creds,
+                change_record,
+                connect_retries=args.connect_retries,
+                retry_delay=args.retry_delay,
+            )
+        )
 
     logger.info("==================== RUN COMPLETE ====================")
     succeeded = [r for r in results if r.success]
@@ -1192,6 +1281,19 @@ def main() -> None:
             r.phase,
             f" error={r.error}" if r.error else "",
         )
+
+    # Call out firewalls that never responded so they are not missed in the
+    # rest of the output - they have no pre/post data for this run.
+    unreachable = [r for r in results if r.phase == "unreachable"]
+    if unreachable:
+        logger.error(
+            "CONNECTION ERRORS: %d firewall(s) did not respond after %d attempt(s) "
+            "and were skipped:",
+            len(unreachable),
+            args.connect_retries + 1,
+        )
+        for r in unreachable:
+            logger.error("   ! %s - %s", r.host, r.error)
 
     # Build the combined HTML report once every device is done, but only if
     # this run actually produced at least one *_comparison.json.
