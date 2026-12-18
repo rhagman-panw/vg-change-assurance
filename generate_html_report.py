@@ -587,6 +587,118 @@ def section_custom(pre_state: Dict, post_state: Optional[Dict], comparison: Opti
 
 
 # --------------------------------------------------------------------------- #
+# Section: configuration changes
+# --------------------------------------------------------------------------- #
+# Max config paths listed per category (added / removed / changed) - the full
+# list is in <CHG>_<host>_config_diff.json. Overridable with --config-max-entries.
+CONFIG_DIFF_MAX_ENTRIES = 200
+
+
+def config_export_rows(pre_state: Dict, post_state: Optional[Dict]) -> List[List[str]]:
+    rows = []
+    for label, state in (("Pre-check", pre_state), ("Post-check", post_state)):
+        if state is None:
+            continue
+        export = (state.get("metadata") or {}).get("config_export")
+        if not isinstance(export, dict):
+            rows.append([esc(label), muted("Config not exported in this run."), ""])
+            continue
+        for kind in ("running", "merged"):
+            e = export.get(kind) or {}
+            if e.get("file"):
+                masked = "secrets masked" if e.get("masked") else "UNMASKED - contains secrets"
+                rows.append([esc(f"{label} {kind}"), f"<code>{esc(e['file'])}</code>", esc(masked)])
+            else:
+                rows.append([esc(f"{label} {kind}"), badge(ERROR), fmt_value(e.get("error") or "not exported")])
+    return rows
+
+
+def config_path_table(title: str, entries: Dict[str, Any], kind: str) -> str:
+    items = list(entries.items())
+    shown = items[:CONFIG_DIFF_MAX_ENTRIES]
+    if kind == "changed":
+        rows = [
+            [f"<code>{esc(p)}</code>", f'<span class="old">{esc(v.get("pre"))}</span>',
+             f'<span class="new">{esc(v.get("post"))}</span>']
+            for p, v in shown
+        ]
+        headers = ["Config path", "Pre-check", "Post-check"]
+    else:
+        rows = [[f"<code>{esc(p)}</code>", esc(v)] for p, v in shown]
+        headers = ["Config path", "Value"]
+    note = ""
+    if len(items) > len(shown):
+        note = muted(f"Showing {len(shown)} of {len(items)} - see the config diff files for the full list.")
+    return f'<div class="diffblock info"><h4>{esc(title)} ({len(items)})</h4>{note}{table(headers, rows, cls="cfg")}</div>'
+
+
+def load_config_diff(comparison: Optional[Dict], directory: str) -> Tuple[Optional[Dict], Optional[str]]:
+    cmp_ = (comparison or {}).get("config_comparison") or {}
+    name = cmp_.get("diff_file")
+    if not name:
+        return None, None
+    return try_load(os.path.join(directory, name))
+
+
+def section_config(
+    pre_state: Dict, post_state: Optional[Dict], comparison: Optional[Dict], directory: str
+) -> Tuple[str, List[str]]:
+    """Configuration changes are informational: INFO when the merged config
+    changed, PASS when identical, SKIP when it could not be compared."""
+    export_rows = config_export_rows(pre_state, post_state)
+    files_html = table(["Run", "Saved file", "Note"], export_rows) if export_rows else ""
+
+    if (pre_state.get("metadata") or {}).get("config_export") is None and not export_rows:
+        return muted("Configuration was not exported."), []
+    if comparison is None:
+        return muted("Configuration will be compared once the post-check has run.") + files_html, []
+
+    cmp_ = comparison.get("config_comparison")
+    if not isinstance(cmp_, dict):
+        return muted("No configuration comparison in this comparison file.") + files_html, []
+    if cmp_.get("status") != "compared":
+        body = muted("Merged configuration was not compared.") + table(
+            ["Reason"], [[fmt_value(cmp_.get("reason") or cmp_.get("status"))]]
+        ) + files_html
+        status = ERROR if cmp_.get("status") == "error" else SKIP
+        return details("Merged configuration", status, body, open_=True, top_level=True), [status]
+
+    counts = cmp_.get("counts") or {}
+    total = sum(int(counts.get(k, 0)) for k in ("added", "removed", "changed"))
+    status = INFO if total else PASS
+    summary = table(
+        ["Added", "Removed", "Changed", "Ignored (upgrade noise)"],
+        [[esc(counts.get("added", 0)), esc(counts.get("removed", 0)),
+          esc(counts.get("changed", 0)), esc(cmp_.get("ignored_count", 0))]],
+    )
+    files = "".join(
+        f"<li><code>{esc(cmp_.get(k))}</code></li>" for k in ("diff_file", "text_diff_file") if cmp_.get(k)
+    )
+    body = summary + (f'<p class="muted">Full diff:</p><ul>{files}</ul>' if files else "")
+    body += muted(
+        "Configuration changes are informational and do not fail the device. "
+        "Expect some differences after an upgrade (new defaults added by the new PAN-OS version)."
+    )
+
+    if total:
+        diff, err = load_config_diff(comparison, directory)
+        if err:
+            body += table(["Problem"], [[fmt_value(err)]])
+        elif diff is None:
+            body += muted("Config diff file not found next to the report.")
+        else:
+            for kind, title in (("changed", "Changed"), ("added", "Added in post-check"), ("removed", "Removed in post-check")):
+                if diff.get(kind):
+                    body += config_path_table(title, diff[kind], kind)
+    else:
+        body += muted("No configuration differences between pre- and post-check.")
+
+    body += files_html
+    extra = f'<span class="cnt">+{counts.get("added", 0)} / -{counts.get("removed", 0)} / ~{counts.get("changed", 0)}</span>'
+    return details("Merged configuration", status, body, extra=extra, top_level=True), [status]
+
+
+# --------------------------------------------------------------------------- #
 # Device model
 # --------------------------------------------------------------------------- #
 # (full title, short label used in the overview table / device header)
@@ -595,6 +707,7 @@ SECTION_TITLES: List[Tuple[str, str]] = [
     ("Snapshot capture", "Capture"),
     ("Snapshot comparison (pre vs. post)", "Comparison"),
     ("Custom op-command checks", "Custom"),
+    ("Configuration changes (pre vs. post)", "Config"),
 ]
 
 
@@ -690,6 +803,7 @@ def load_device(prefix: str, pre: str, post: Optional[str], comp: Optional[str])
             section_capture(pre_s, post_s),
             section_comparison(comp_d, pre_s, post_s),
             section_custom(pre_s, post_s, comp_d),
+            section_config(pre_s, post_s, comp_d, os.path.dirname(pre) or "."),
         ]
         dev.sections = [
             (title, short, content, sts)
@@ -785,10 +899,12 @@ table.overview td{vertical-align:middle}
 table.overview a{font-family:Consolas,monospace;font-weight:600;color:var(--info);text-decoration:none}
 table.overview a:hover{text-decoration:underline}
 pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:Consolas,monospace;font-size:12px}
+table.cfg td{word-break:break-all}
 code{font-family:Consolas,monospace;font-size:12px}
 .old{color:var(--fail)}.new{color:var(--pass)}
 .muted{color:var(--muted);margin:6px 0}
 .diffblock{margin:8px 0}.diffblock h4{margin:4px 0;font-size:13px;color:var(--fail)}
+.diffblock.info h4{color:var(--info)}
 .diffblock ul{margin:4px 0 4px 18px;padding:0}
 details.raw{margin:6px 0}details.raw>summary{cursor:pointer;color:var(--info);font-size:12px}
 details.raw pre{background:var(--code-bg);border:1px solid var(--line);padding:8px;max-height:400px;overflow:auto;margin-top:4px}
@@ -1081,7 +1197,7 @@ def write_report(title_key: str, devices: List[Device], out: str, theme: str = "
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    global RAW_DATA_MAX_ENTRIES
+    global RAW_DATA_MAX_ENTRIES, CONFIG_DIFF_MAX_ENTRIES
     parser = argparse.ArgumentParser(
         description="Render pre/post upgrade check JSON as a combined HTML report per change record."
     )
@@ -1112,12 +1228,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"are_fib_routes) with more than N entries (default: {RAW_DATA_MAX_ENTRIES}).",
     )
     parser.add_argument(
+        "--config-max-entries",
+        type=int,
+        default=CONFIG_DIFF_MAX_ENTRIES,
+        metavar="N",
+        help="Max config paths listed per category (added/removed/changed) in the "
+        f"Configuration changes section (default: {CONFIG_DIFF_MAX_ENTRIES}).",
+    )
+    parser.add_argument(
         "-o", "--output",
         help="Output HTML path. Only honoured when exactly one report is produced "
         "(default: <change_record>_report.html in --dir).",
     )
     args = parser.parse_args(argv)
     RAW_DATA_MAX_ENTRIES = max(0, args.raw_max_entries)
+    CONFIG_DIFF_MAX_ENTRIES = max(0, args.config_max_entries)
 
     # ---- Explicit single-device mode -------------------------------------
     if args.pre:

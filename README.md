@@ -4,7 +4,8 @@ Tools for checking Palo Alto Networks firewalls before and after a PAN-OS upgrad
 
 | File | Purpose |
 |---|---|
-| [`pre_post_checks_html.py`](pre_post_checks_html.py) | Connects to each firewall, runs readiness checks and state snapshots, saves them as JSON, and on the second run compares pre vs. post. |
+| [`pre_post_checks_html.py`](pre_post_checks_html.py) | Connects to each firewall, runs readiness checks and state snapshots, exports the configuration, saves everything to a folder per change record, and on the second run compares pre vs. post. |
+| [`config_diff.py`](config_diff.py) | Masks secrets in exported configs and compares two configs setting by setting. Used by the check script. |
 | [`generate_html_report.py`](generate_html_report.py) | Reads the JSON files and builds one combined HTML report per change record. Called automatically by the check script after a post-check run; can also be run on its own. |
 
 ---
@@ -35,7 +36,7 @@ python -m venv .venv
 pip install pan-os-python panos-upgrade-assurance
 ```
 
-`generate_html_report.py` uses only the Python standard library. It must sit in the **same folder** as the check script for the automatic report to work.
+`generate_html_report.py` and `config_diff.py` use only the Python standard library. Both must sit in the **same folder** as the check script.
 
 ---
 
@@ -45,19 +46,21 @@ The same command is run twice for a change: once before the upgrade and once aft
 
 ```mermaid
 flowchart TD
-    A[Start: change record + credentials] --> B[For each device in inventory]
-    B --> C[Connect to firewall]
-    C --> D{CHG_host_pre_check.json exists?}
-    D -- No --> E[PRE phase: readiness checks + snapshots + custom op checks]
-    E --> F[Save CHG_host_pre_check.json]
-    D -- Yes --> G[POST phase: same checks]
-    G --> H[Save CHG_host_post_check.json]
-    H --> I[Compare pre vs post]
-    I --> J[Save CHG_host_comparison.json]
+    A[Start: change record] --> A2[Create output-dir/CHG folder]
+    A2 --> A3[Credentials]
+    A3 --> B[For each device in inventory]
+    B --> C[Connect to firewall, with retries]
+    C --> D{CHG_host_pre_check.json in the CHG folder?}
+    D -- No --> E[PRE phase: readiness checks + snapshots + custom op checks + config export]
+    E --> F[Save CHG_host_pre_check.json and pre config files]
+    D -- Yes --> G[POST phase: same checks + config export]
+    G --> H[Save CHG_host_post_check.json and post config files]
+    H --> I[Compare pre vs post state and merged config]
+    I --> J[Save CHG_host_comparison.json and CHG_host_config_diff.json/.txt]
     F --> K[Next device]
     J --> K
     K --> L{Any comparison files created this run?}
-    L -- Yes --> M[Build CHG_report.html for all devices on the change]
+    L -- Yes --> M[Build CHG_report.html in the CHG folder]
     L -- No --> N[Done]
     M --> N
 ```
@@ -69,12 +72,14 @@ What is collected in each phase:
 | **Readiness checks** | `CheckFirewall.run_readiness_checks()`, one check at a time | A check that raises an exception is recorded as `ERROR` for that check only; the others still run. |
 | **State snapshots** | `CheckFirewall.run_snapshots()` | An area that cannot be captured is saved with `"snapshot": null` and a `reason`. |
 | **Custom op checks** | `fw.op(<command>)` for each entry in `CUSTOM_OP_CHECKS` | A failing command is saved as `{"error": "..."}` for that entry only. |
+| **Configuration export** | Running config (export API) and merged config (`show config merged`) | A failed export is recorded in `metadata.config_export` with the reason; the device's other checks still run. See [Configuration export and comparison](#configuration-export-and-comparison). |
 
 During the post phase the comparison is made up of:
 
 - **Snapshot comparison:** `SnapshotCompare` on every snapshot area that has data on **both** sides. Areas with no data on either side are skipped and listed in a log warning (and shown as `SKIPPED` in the HTML report).
 - **Readiness check comparison:** a shallow diff of the pre and post readiness results (`changed` / `added` / `removed`).
 - **Custom check comparison:** a shallow diff of the custom op-command output.
+- **Configuration comparison:** the pre and post **merged** configs compared setting by setting. Config changes are informational and never fail a device.
 
 A short summary of each device's comparison is printed to the console.
 
@@ -97,15 +102,25 @@ python pre_post_checks_html.py --change-record CHG0012345 --report-theme dark
 
 :: Post-check run without building the HTML report
 python pre_post_checks_html.py --change-record CHG0012345 --no-html-report
+
+:: Keep all change folders under a shared location
+python pre_post_checks_html.py --change-record CHG0012345 --output-dir D:\ChangeEvidence
+
+:: Keep an unmasked running-config backup that can be imported for a restore
+python pre_post_checks_html.py --change-record CHG0012345 --keep-secrets
 ```
 
 ### Command-line options
 
 | Option | Description |
 |---|---|
-| `--change-record CR_NUMBER` | Change record number used as the first part of every output filename. If omitted you are prompted for it. Must not be empty or contain `/ \ : * ? " < > \|`. |
+| `--change-record CR_NUMBER` | Change record number. Used as the output folder name and the first part of every output filename. If omitted you are prompted for it. Must not be empty or contain `/ \ : * ? " < > \|`. |
 | `--host HOST` | Process a single device. Overrides any inventory file. |
 | `--inventory-file PATH` | CSV file listing devices. |
+| `--output-dir PATH` | Base folder for output. Files go in `PATH\<CHG>\`, which is created if needed (default: current folder). |
+| `--keep-secrets` | Save the running-config backup **unmasked** so it can be imported for a restore. The file then contains password hashes and keys. The merged config is always masked. |
+| `--connect-retries N` | Times to retry a firewall that doesn't respond before moving to the next one (default `2`, so 3 attempts). Authentication errors are not retried. |
+| `--retry-delay SECONDS` | Wait between connection attempts (default `10`). |
 | `--no-html-report` | Don't build the combined HTML report after post-checks. |
 | `--report-theme {auto,light,dark}` | Starting theme of the generated report (default `auto`, which follows the viewer's OS setting). |
 
@@ -132,28 +147,48 @@ fw1.example.com
 
 ### Typical change workflow
 
-1. **Before the upgrade:** run the script with the change record. Each device gets a `*_pre_check.json`.
-2. Review the pre-check results (optionally build a pre-check-only report with `python generate_html_report.py CHG0012345`) and fix anything that would block the upgrade.
+1. **Before the upgrade:** run the script with the change record. The `CHG0012345` folder is created and each device gets a `*_pre_check.json` plus its pre-change config files.
+2. Review the pre-check results (optionally build a pre-check-only report with `python generate_html_report.py CHG0012345 --dir CHG0012345`) and fix anything that would block the upgrade.
 3. Perform the upgrade.
-4. **After the upgrade:** run the script again with the **same change record, from the same folder**. Each device with a pre-check file gets a `*_post_check.json` and `*_comparison.json`, and `CHG0012345_report.html` is built.
+4. **After the upgrade:** run the script again with the **same change record and the same `--output-dir`** (or from the same folder if you didn't use it). Each device with a pre-check file gets a `*_post_check.json`, `*_comparison.json` and config diff, and `CHG0012345\CHG0012345_report.html` is built.
 5. Review the report.
 
-> To repeat a pre-check for a device, delete (or move) its `*_pre_check.json` first. Otherwise the next run is treated as a post-check.
+> To repeat a pre-check for a device, delete (or move) its `*_pre_check.json` from the change folder first. Otherwise the next run is treated as a post-check.
 
 ---
 
 ## Output files
 
-All files are written to the **current working directory**.
+All files for a change are written to **`<output-dir>\<CHG>\`**. `<output-dir>` defaults to the current folder and is set with `--output-dir`. Filenames keep the `<CHG>_` prefix, so a file copied out of the folder still shows which change it belongs to.
+
+```
+CHG0012345\
+  CHG0012345_fw1_pre_check.json
+  CHG0012345_fw1_pre_running_config.xml
+  CHG0012345_fw1_pre_merged_config.xml
+  CHG0012345_fw1_post_check.json
+  CHG0012345_fw1_post_running_config.xml
+  CHG0012345_fw1_post_merged_config.xml
+  CHG0012345_fw1_comparison.json
+  CHG0012345_fw1_config_diff.json
+  CHG0012345_fw1_config_diff.txt
+  CHG0012345_report.html
+```
 
 | File | Created by | Contents |
 |---|---|---|
-| `<CHG>_<host>_pre_check.json` | Pre phase | `metadata`, `readiness_checks`, `state_snapshot`, `custom_checks` |
+| `<CHG>_<host>_pre_check.json` | Pre phase | `metadata` (including `schema_version`, `routing_mode` and `config_export`), `readiness_checks`, `state_snapshot`, `custom_checks` |
 | `<CHG>_<host>_post_check.json` | Post phase | Same structure as the pre-check |
-| `<CHG>_<host>_comparison.json` | Post phase | `timestamp`, `ignored_keys`, `native_snapshot_comparison`, `readiness_check_comparison`, `custom_check_comparison` |
+| `<CHG>_<host>_<phase>_running_config.xml` | Both phases | Running config backup (secrets masked unless `--keep-secrets`) |
+| `<CHG>_<host>_<phase>_merged_config.xml` | Both phases | Merged config: local plus Panorama-pushed (secrets always masked) |
+| `<CHG>_<host>_comparison.json` | Post phase | `metadata`, `timestamp`, `ignored_keys`, `native_snapshot_comparison`, `readiness_check_comparison`, `custom_check_comparison`, `config_comparison` (summary counts) |
+| `<CHG>_<host>_config_diff.json` | Post phase | Every added, removed and changed config setting, by config path |
+| `<CHG>_<host>_config_diff.txt` | Post phase | The same differences as a `git diff`-style text file |
 | `<CHG>_report.html` | End of a post-check run, or `generate_html_report.py` | Combined report for every device on the change record |
 
 `<host>` is the hostname reported by the firewall, or the address from the inventory if the firewall doesn't report one.
+
+> **Files from before this version:** they were written to the working folder and have an older `schema_version`, so they can't be used as pre-checks. If an old pre-check is found in the working folder, the script logs a warning and runs a new pre-check in the change folder.
 
 Example readiness check result:
 
@@ -273,20 +308,62 @@ CUSTOM_OP_CHECKS = {
 
 The diff compares the full output text. Output containing counters or timers will always show as changed, so these checks are most useful for output that should stay stable.
 
+### Configuration export and comparison
+
+Each phase exports two configs into the change folder:
+
+| Config | How it's exported | Used for |
+|---|---|---|
+| **Running config** | Export API, the same file as *Device > Setup > Operations > Export named configuration snapshot* | Backup. **Local config only:** Panorama template and device-group settings are not in it. |
+| **Merged config** | `show config merged` | **The comparison.** Local config plus everything pushed from Panorama, i.e. what the firewall actually runs. |
+
+**How the comparison works.** Each config is flattened into one line per setting, keyed by its config path, for example:
+
+```
+/config/devices/entry[@name='localhost.localdomain']/network/interface/ethernet/entry[@name='ethernet1/1']/layer3/mtu = 1500
+```
+
+- Named entries are matched by name and list members by value, so **reordering** objects, interfaces or members is not reported as a change.
+- **Security rule order** does matter, so the order of rules under each `rules` element is compared as a separate `.../rules/@order` setting.
+- Paths matching `CONFIG_DIFF_IGNORE` are left out.
+
+**Upgrade noise.** A PAN-OS upgrade changes some config on its own. `CONFIG_DIFF_IGNORE` (regexes matched against config paths) ignores these by default:
+
+| Pattern | Ignores |
+|---|---|
+| `^/config/@(version\|detail-version\|urldb)$` | Config schema and content version stamps on `<config>` |
+| `/@(admin\|dirtyId\|time\|uuid-time)$` | Change-tracking attributes |
+
+New default settings added by the new PAN-OS version **are** still reported, because they may matter. They show as *Added in post-check*. Add patterns for anything else you want ignored:
+
+```python
+CONFIG_DIFF_IGNORE = list(config_diff.DEFAULT_IGNORE_PATTERNS) + [
+    r"/deviceconfig/system/update-schedule/",
+]
+```
+
+**Secrets.** The text of elements listed in `CONFIG_SECRET_TAGS` (`phash`, `password`, `private-key`, `pre-shared-key`, `key`, `secret`, SNMP `community` and others) is replaced with `***MASKED*** sha256:<12 hex chars>`. The fingerprint means a changed password or key is still reported as changed without the value being written to disk. If a config can't be parsed for masking, it is **not saved**, and the reason is recorded.
+
+`--keep-secrets` saves the running-config backup exactly as exported, so it can be imported for a restore. Store that folder securely. The merged config is always masked.
+
+**Status.** Config changes are **informational**: the report shows `INFO` when the merged config changed and `PASS` when it didn't. They never fail a device. A comparison that couldn't run (for example, the export failed on one side) shows as `SKIPPED` with the reason.
+
+Set `CONFIG_EXPORT_ENABLED = False` in the script to turn off config export and comparison.
+
 ---
 
 ## HTML report
 
-The check script builds `<CHG>_report.html` automatically at the end of any run that created at least one comparison file. It is built once per run and includes **every device on the change record** found in the folder, including devices checked in earlier runs.
+The check script builds `<CHG>_report.html` in the change folder automatically at the end of any run that created at least one comparison file. It is built once per run and includes **every device on the change record** found in the change folder, including devices checked in earlier runs.
 
 ### Running it manually
 
 ```bat
-:: One report per change record found in the current folder
-python generate_html_report.py
+:: All devices for one change record (point --dir at the change folder)
+python generate_html_report.py CHG0012345 --dir CHG0012345
 
-:: All devices for one change record
-python generate_html_report.py CHG0012345
+:: One report per change record found in a folder
+python generate_html_report.py --dir CHG0012345
 
 :: Several change records (one report each)
 python generate_html_report.py CHG0012345 CHG0067890
@@ -294,8 +371,8 @@ python generate_html_report.py CHG0012345 CHG0067890
 :: A single device
 python generate_html_report.py CHG0012345_fw1.example.com
 
-:: Different folder, output name and theme
-python generate_html_report.py CHG0012345 --dir .\output -o CHG0012345.html --theme dark
+:: Different output name and theme
+python generate_html_report.py CHG0012345 --dir D:\ChangeEvidence\CHG0012345 -o CHG0012345.html --theme dark
 
 :: Explicit files for one device
 python generate_html_report.py --pre a.json --post b.json --comparison c.json -o out.html
@@ -304,9 +381,11 @@ python generate_html_report.py --pre a.json --post b.json --comparison c.json -o
 | Option | Description |
 |---|---|
 | `CHANGE_RECORD ...` | A change record (all its devices) or a full `<CHG>_<host>` prefix (one device). If omitted, every change record in the folder gets a report. |
-| `--dir PATH` | Folder containing the JSON files (default: current folder). Reports are written here. |
+| `--dir PATH` | Folder containing the JSON files, normally the change folder (default: current folder). Reports are written here. |
 | `-o, --output PATH` | Output file. Only used when a single report is produced. |
 | `--theme {auto,light,dark}` | Starting theme (default `auto`). |
+| `--raw-max-entries N` | Leave out the raw data of route tables with more than `N` entries (default `100`). |
+| `--config-max-entries N` | Max config paths listed per category (added, removed, changed) in the Configuration changes section (default `200`). The full list is always in `*_config_diff.json`. |
 | `--pre / --post / --comparison` | Explicit file paths for a single device. |
 
 Files are found by `<CHG>_*_pre_check.json`; the post-check and comparison files are optional, so a report can be built after the pre-check alone. The change record is taken as the text before the first `_` in the filename, so **change record numbers must not contain underscores**.
@@ -321,6 +400,7 @@ Files are found by `<CHG>_*_pre_check.json`; the post-check and comparison files
   - **Snapshot capture:** whether each area was captured on each run and how many entries it has; expand for the failure reason and raw data.
   - **Snapshot comparison:** a failed area expands straight down to a table of changed values (pre vs. post), along with added/missing entries and percentage thresholds. Areas that couldn't be compared show as `SKIPPED` with the reason from each side.
   - **Custom op checks:** errors, whether output changed, and the raw output.
+  - **Configuration changes:** counts of added, removed and changed settings in the merged config, tables of the changed config paths with pre and post values, which config files were saved (and whether they're masked), and the names of the full diff files. The full XML is never embedded in the report.
   - **Ignored keys** and any **file load errors** (a JSON file that won't load is reported here; other devices still appear).
 - **Toolbar:** expand devices / expand everything / collapse all, *Show only issues*, a hostname filter, and a theme selector (System, Light, Dark). The selected theme is remembered by the browser.
 
@@ -333,6 +413,7 @@ Status meanings:
 | `ERROR` | Check couldn't run, or a file couldn't be loaded |
 | `SKIPPED` | Not compared because data was missing on one or both sides |
 | `N/A` | Not evaluated (e.g. `session_stats` without thresholds) |
+| `INFO` | Configuration changed between pre and post. Review it, but it doesn't fail the device. |
 
 All times are shown as `YYYY-MM-DD HH:MM:SS (UTC±HH:MM)` in the time zone of the machine that generated the report.
 
@@ -349,14 +430,17 @@ The report is a single HTML file with no external dependencies, so it can be att
 | `ha` shows `ERROR` with *"Device is not a member of an HA pair"* | Standalone firewall. | Expected; remove `{"ha": {}}` if no firewalls are in HA. |
 | `are_routes` fails with only `uptime` changes | Route uptime changes between runs. | `uptime` is already in `SNAPSHOT_IGNORE_KEYS["are_routes"]`; add similar keys for other areas if needed. |
 | `session_stats` shows `N/A` | No `thresholds` configured. | Add `thresholds` for `session_stats` in `SNAPSHOT_REPORT_CONFIG`. |
-| Second run did a pre-check instead of a post-check | The pre-check file wasn't found: different folder, different change record, or the firewall reported a different hostname. | Run from the same folder with the same change record. Check the filename prefix in the log. |
-| HTML report wasn't created | Pre-check-only run, `--no-html-report` was used, or `generate_html_report.py` isn't next to the check script. | Check the log for *"HTML report skipped"*, or run `python generate_html_report.py <CHG>` manually. |
-| Device missing from the report | Its pre-check file is in another folder or under another change record. | Move the files into the same folder, or use `--dir`. |
+| Second run did a pre-check instead of a post-check | The pre-check file wasn't found in the change folder: different `--output-dir`, different change record, the firewall reported a different hostname, or the pre-check is an old file in the working folder (look for *"Found a pre-check in the old location"*). | Use the same change record and `--output-dir` for both runs. Check the filename prefix and the *Output folder* line in the log. |
+| *"Cannot create output folder"* at startup | No permission, or the path is on a drive that isn't available. | Choose another `--output-dir`. Nothing is sent to the firewalls until the folder exists. |
+| Configuration changes `SKIPPED` | The config export failed on the pre or post run (reason shown), or the account can't run `show config merged`. | Check the reason in the report. The API account needs permission for config export and operational commands. |
+| Many config changes after an upgrade with no admin changes | New default settings added by the new PAN-OS version. | Expected. Review them once, then add regexes to `CONFIG_DIFF_IGNORE` for any you don't want to see again. |
+| HTML report wasn't created | Pre-check-only run, `--no-html-report` was used, or `generate_html_report.py` isn't next to the check script. | Check the log for *"HTML report skipped"*, or run `python generate_html_report.py <CHG> --dir <CHG>` manually. |
+| Device missing from the report | Its pre-check file is in another change folder or under another change record. | Move the files into the same change folder, or use `--dir`. |
 
 The check script writes its log to the console (stderr). To keep a copy, redirect only stderr so the username and password prompts stay visible:
 
 ```bat
-python 04220012_2026-10-01_pre_post_checks_v2.py --change-record CHG0012345 2> CHG0012345_run.log
+python pre_post_checks_html.py --change-record CHG0012345 2> CHG0012345_run.log
 ```
 
 The log then goes only to the file, not the screen.
@@ -370,10 +454,10 @@ The log then goes only to the file, not the screen.
 | Code | Meaning |
 |---|---|
 | `0` | All devices processed successfully |
-| `1` | Setup problem: invalid change record, no inventory, missing inventory file, or missing credentials |
+| `1` | Setup problem: invalid change record, output folder couldn't be created, no inventory, missing inventory file, or missing credentials |
 | `2` | One or more devices failed (connection, authentication or unexpected error). Other devices are still processed and the report is still built. |
 
-Readiness check failures and comparison differences do **not** change the exit code; review the report for those.
+Readiness check failures, comparison differences and config changes do **not** change the exit code; review the report for those.
 
 **Report generator**
 
