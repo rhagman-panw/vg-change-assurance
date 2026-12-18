@@ -15,24 +15,30 @@ At startup the script prompts for a change record number (e.g. CHG0012345).
 That value is used as the leading component of every output filename so that
 all artifacts are clearly tied to a specific change ticket.
 
+All output files are written to "<output-dir>/<change_record>/" (output-dir
+defaults to the current folder).
+
 For every device in the inventory:
 
     1. Connect to the firewall (PAN-OS API, getpass-collected credentials).
     2. Derive the file prefix:  <change_record>_<hostname>
-    3. Look for "<change_record>_<hostname>_pre_check.json" in the local directory.
-         - If it does NOT exist:
-               * This is a PRE-UPGRADE run.
-               * Run readiness checks + state snapshot.
-               * Save raw output to "<change_record>_<hostname>_pre_check.json".
-         - If it DOES exist:
-               * This is a POST-UPGRADE run.
-               * Run the same readiness checks + state snapshot.
-               * Save raw output to "<change_record>_<hostname>_post_check.json".
-               * Compare pre vs. post using panos-upgrade-assurance's
-                 SnapshotCompare (plus a manual diff for the custom,
-                 non-native data points collected via op commands).
-               * Save the diff to "<change_record>_<hostname>_comparison.json".
-               * Print a human-readable summary to the console.
+    3. Look for "<change_record>_<hostname>_pre_check.json" in the change folder.
+          - If it does NOT exist:
+                * This is a PRE-UPGRADE run.
+                * Run readiness checks + state snapshot.
+                * Export the running config (backup) and merged config.
+                * Save raw output to "<change_record>_<hostname>_pre_check.json".
+          - If it DOES exist:
+                * This is a POST-UPGRADE run.
+                * Run the same readiness checks + state snapshot + config export.
+                * Save raw output to "<change_record>_<hostname>_post_check.json".
+                * Compare pre vs. post using panos-upgrade-assurance's
+                  SnapshotCompare (plus a manual diff for the custom,
+                  non-native data points collected via op commands).
+                * Compare the pre and post merged configs (config_diff.py).
+                * Save the diffs to "<change_record>_<hostname>_comparison.json"
+                  and "<change_record>_<hostname>_config_diff.json/.txt".
+                * Print a human-readable summary to the console.
 
 Inventory
 ---------
@@ -71,6 +77,7 @@ import json
 import logging
 import os
 import sys
+import time
 import traceback
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
@@ -108,6 +115,15 @@ except ImportError:  # pragma: no cover
     )
     raise
 
+try:
+    import config_diff  # lives next to this script
+except ImportError:  # pragma: no cover
+    print(
+        "ERROR: 'config_diff.py' must be in the same folder as this script.",
+        file=sys.stderr,
+    )
+    raise
+
 
 # --------------------------------------------------------------------------- #
 # Logging configuration
@@ -140,7 +156,32 @@ DEFAULT_CSV_NAME = "devices.csv"
 # data captured by the current one. Bump this whenever the structure or the
 # meaning of the captured data changes.
 # --------------------------------------------------------------------------- #
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"  # 3: adds metadata.config_export (running + merged config)
+
+# --------------------------------------------------------------------------- #
+# Configuration export / comparison
+#
+# Each phase exports two configs into the change folder:
+#   running config  (<CHG>_<host>_<phase>_running_config.xml) - backup, the
+#                   same file as Device > Setup > Operations > Export. Local
+#                   config only: Panorama template/device-group settings are
+#                   NOT included.
+#   merged config   (<CHG>_<host>_<phase>_merged_config.xml) - local config
+#                   plus everything pushed from Panorama, i.e. what the
+#                   firewall actually runs. THIS is the config compared.
+#
+# Secrets (CONFIG_SECRET_TAGS) are masked in both files; --keep-secrets keeps
+# the running-config backup unmasked so it can be imported for a restore.
+# Paths matching a regex in CONFIG_DIFF_IGNORE are left out of the comparison.
+# Config changes are informational - they never fail a device.
+# --------------------------------------------------------------------------- #
+CONFIG_EXPORT_ENABLED = True
+MERGED_CONFIG_CMD = "<show><config><merged></merged></config></show>"
+CONFIG_SECRET_TAGS: List[str] = list(config_diff.DEFAULT_SECRET_TAGS)
+CONFIG_DIFF_IGNORE: List[str] = list(config_diff.DEFAULT_IGNORE_PATTERNS) + [
+    # Add regexes for config paths to ignore, e.g.:
+    # r"/deviceconfig/system/update-schedule/",
+]
 
 # --------------------------------------------------------------------------- #
 # Routing engine detection
@@ -433,23 +474,67 @@ def collect_change_record(cli_value: Optional[str] = None) -> str:
 # --------------------------------------------------------------------------- #
 # Connection handling
 # --------------------------------------------------------------------------- #
-def connect_firewall(host: str, creds: DeviceCredentials) -> Firewall:
-    """Establish an authenticated connection to a single firewall."""
-    logger.info("Connecting to %s ...", host)
-    try:
-        fw = Firewall(host, creds.username, creds.password)
-        # Force a lightweight API call to validate connectivity/auth early.
-        fw.refresh_system_info()
-        logger.info("Connected to %s (hostname reported: %s)", host, fw.hostname)
-        return fw
-    except PanConnectionTimeout as exc:
-        raise ConnectionError(f"Connection to {host} timed out: {exc}") from exc
-    except PanURLError as exc:
-        raise ConnectionError(f"Unable to reach {host}: {exc}") from exc
-    except PanXapiError as exc:
-        raise PermissionError(f"Authentication/API error for {host}: {exc}") from exc
-    except Exception as exc:  # noqa: BLE001 - surface any unexpected error
-        raise RuntimeError(f"Unexpected error connecting to {host}: {exc}") from exc
+# Retries after the first failed attempt (2 retries = 3 attempts in total) and
+# the wait between attempts. Both can be overridden on the command line.
+DEFAULT_CONNECT_RETRIES = 2
+DEFAULT_RETRY_DELAY_SECONDS = 10
+
+
+class FirewallUnreachableError(ConnectionError):
+    """The firewall did not respond to any connection attempt.
+
+    Raised only by connect_firewall(), so a network error later in the run
+    (while collecting data) is not reported as an unreachable firewall.
+    """
+
+
+def connect_firewall(
+    host: str,
+    creds: DeviceCredentials,
+    retries: int = DEFAULT_CONNECT_RETRIES,
+    retry_delay: float = DEFAULT_RETRY_DELAY_SECONDS,
+) -> Firewall:
+    """Establish an authenticated connection to a single firewall.
+
+    Only "no response" errors are retried: timeouts, unreachable host,
+    connection refused or reset (e.g. a firewall that is still rebooting
+    after an upgrade). Authentication/API errors are NOT retried - repeating
+    bad credentials can lock the admin account.
+
+    Raises FirewallUnreachableError once every attempt has failed.
+    """
+    attempts = max(0, retries) + 1
+    last_error = ""
+
+    for attempt in range(1, attempts + 1):
+        logger.info("Connecting to %s (attempt %d/%d) ...", host, attempt, attempts)
+        try:
+            fw = Firewall(host, creds.username, creds.password)
+            # Force a lightweight API call to validate connectivity/auth early.
+            fw.refresh_system_info()
+            logger.info("Connected to %s (hostname reported: %s)", host, fw.hostname)
+            return fw
+        except PanConnectionTimeout as exc:
+            last_error = f"connection timed out: {exc}"
+        except PanURLError as exc:  # subclass of PanXapiError - must come first
+            last_error = f"unable to reach host: {exc}"
+        except PanXapiError as exc:
+            raise PermissionError(f"Authentication/API error for {host}: {exc}") from exc
+        except OSError as exc:  # socket timeout / connection reset outside pan-os-python
+            last_error = f"network error: {exc}"
+        except Exception as exc:  # noqa: BLE001 - surface any unexpected error
+            raise RuntimeError(f"Unexpected error connecting to {host}: {exc}") from exc
+
+        if attempt < attempts:
+            logger.warning(
+                "[%s] Connection attempt %d/%d failed (%s). Retrying in %gs...",
+                host, attempt, attempts, last_error, retry_delay,
+            )
+            time.sleep(retry_delay)
+
+    raise FirewallUnreachableError(
+        f"No response from {host} after {attempts} attempt(s) - last error: {last_error}"
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -716,6 +801,161 @@ def load_json(path: str) -> Dict[str, Any]:
         return json.load(fh)
 
 
+def device_file(out_dir: str, file_prefix: str, suffix: str) -> str:
+    """Path of one output file: <out_dir>/<change_record>_<hostname><suffix>."""
+    return os.path.join(out_dir, f"{file_prefix}{suffix}")
+
+
+def prepare_change_dir(base_dir: str, change_record: str) -> str:
+    """Create (if needed) and return <base_dir>/<change_record>."""
+    change_dir = os.path.join(base_dir, change_record)
+    os.makedirs(change_dir, exist_ok=True)
+    return change_dir
+
+
+# --------------------------------------------------------------------------- #
+# Configuration export / comparison
+# --------------------------------------------------------------------------- #
+def export_running_config(fw: Firewall) -> Tuple[Optional[str], Optional[str]]:
+    """Export running-config.xml via the export API. Returns (xml, error)."""
+    try:
+        fw.xapi.export(category="configuration")
+    except Exception as exc:  # noqa: BLE001
+        return None, f"running config export failed: {exc}"
+    # pan-python stores attachments in export_result["content"]; if the
+    # firewall answered with an inline XML document, use that instead.
+    content = (getattr(fw.xapi, "export_result", None) or {}).get("content")
+    if not content:
+        content = getattr(fw.xapi, "xml_document", None)
+    if not content:
+        return None, "running config export returned no content"
+    if isinstance(content, bytes):
+        content = content.decode("utf-8", "replace")
+    return str(content), None
+
+
+def export_merged_config(fw: Firewall) -> Tuple[Optional[str], Optional[str]]:
+    """Return the merged (local + Panorama) config via 'show config merged'.
+    Returns (xml, error)."""
+    try:
+        resp = fw.op(MERGED_CONFIG_CMD, cmd_xml=False, xml=True)
+    except Exception as exc:  # noqa: BLE001
+        return None, f"merged config export failed: {exc}"
+    text = resp.decode("utf-8", "replace") if isinstance(resp, bytes) else str(resp)
+    if not text.strip():
+        return None, "merged config export returned no content"
+    return text, None
+
+
+def save_config_exports(
+    fw: Firewall,
+    out_dir: str,
+    file_prefix: str,
+    phase: str,
+    keep_secrets: bool = False,
+) -> Dict[str, Any]:
+    """Export the running and merged configs and save them in *out_dir*.
+
+    Never raises: a failed export or save is recorded under "error" for that
+    config so the device's other checks are unaffected. A config that cannot
+    be parsed for masking is NOT written, so secrets never reach disk by
+    accident. Only the running-config backup can be kept unmasked.
+    """
+    exports = (
+        ("running", export_running_config, keep_secrets),
+        ("merged", export_merged_config, False),
+    )
+    info: Dict[str, Any] = {}
+    for kind, exporter, keep in exports:
+        entry: Dict[str, Any] = {"file": None, "masked": not keep, "masked_count": 0, "error": None}
+        info[kind] = entry
+
+        xml_text, error = exporter(fw)
+        if error or xml_text is None:
+            entry["error"] = error or "no content"
+            logger.warning("[%s] %s", fw.hostname, entry["error"])
+            continue
+        try:
+            data, count = config_diff.prepare_config_for_save(
+                xml_text, mask=not keep, secret_tags=CONFIG_SECRET_TAGS
+            )
+            name = f"{file_prefix}_{phase}_{kind}_config.xml"
+            with open(os.path.join(out_dir, name), "w", encoding="utf-8") as fh:
+                fh.write(data)
+        except Exception as exc:  # noqa: BLE001
+            entry["error"] = f"could not save {kind} config: {exc}"
+            logger.warning("[%s] %s", fw.hostname, entry["error"])
+            continue
+
+        entry["file"] = name
+        entry["masked_count"] = count
+        if keep:
+            logger.warning(
+                "[%s] Saved %s config UNMASKED (--keep-secrets) - the file contains "
+                "password hashes and keys: %s", fw.hostname, kind, name,
+            )
+        else:
+            logger.info("[%s] Saved %s config (%d secret(s) masked): %s", fw.hostname, kind, count, name)
+    return info
+
+
+def compare_configs(
+    out_dir: str,
+    file_prefix: str,
+    pre_state: Dict[str, Any],
+    post_state: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Compare the pre and post merged configs and write
+    <prefix>_config_diff.json (structural) and _config_diff.txt (unified).
+
+    Returns a short summary for comparison.json. Never raises.
+    """
+    def merged(state: Dict[str, Any]) -> Dict[str, Any]:
+        export = (state.get("metadata") or {}).get("config_export") or {}
+        return export.get("merged") or {}
+
+    pre_e, post_e = merged(pre_state), merged(post_state)
+    reasons = [
+        f"{label}: {e.get('error') or 'merged config not exported'}"
+        for label, e in (("pre", pre_e), ("post", post_e))
+        if not e.get("file")
+    ]
+    if reasons:
+        return {"status": "skipped", "reason": "; ".join(reasons)}
+
+    try:
+        with open(os.path.join(out_dir, pre_e["file"]), encoding="utf-8") as fh:
+            pre_xml = fh.read()
+        with open(os.path.join(out_dir, post_e["file"]), encoding="utf-8") as fh:
+            post_xml = fh.read()
+        diff, text = config_diff.compare_config_texts(
+            pre_xml, post_xml, CONFIG_DIFF_IGNORE,
+            pre_label=pre_e["file"], post_label=post_e["file"],
+        )
+        diff["metadata"] = {
+            "schema_version": SCHEMA_VERSION,
+            "timestamp": dt.datetime.now(dt.timezone.utc).isoformat() + "Z",
+            "pre_file": pre_e["file"],
+            "post_file": post_e["file"],
+        }
+        diff_name = f"{file_prefix}_config_diff.json"
+        text_name = f"{file_prefix}_config_diff.txt"
+        save_json(diff, os.path.join(out_dir, diff_name))
+        with open(os.path.join(out_dir, text_name), "w", encoding="utf-8") as fh:
+            fh.write(text or "No configuration differences.\n")
+    except Exception as exc:  # noqa: BLE001
+        logger.error("Config comparison failed for %s: %s", file_prefix, exc)
+        return {"status": "error", "reason": f"config comparison failed: {exc}"}
+
+    return {
+        "status": "compared",
+        "counts": diff["counts"],
+        "ignored_count": diff["ignored_count"],
+        "diff_file": diff_name,
+        "text_diff_file": text_name,
+    }
+
+
 def schema_version_of(state: Any) -> Optional[str]:
     """Return metadata.schema_version of a saved state, or None if absent
     (files written before schema versioning was introduced)."""
@@ -966,31 +1206,63 @@ def summarize_comparison(comparison: Dict[str, Any]) -> Dict[str, Any]:
     custom_diff = comparison.get("custom_check_comparison", {})
     summary["custom_changed_keys"] = list(custom_diff.get("changed", {}).keys())
 
+    config_cmp = comparison.get("config_comparison")
+    if isinstance(config_cmp, dict):
+        if config_cmp.get("status") == "compared":
+            summary["config_changes"] = config_cmp.get("counts")
+        else:
+            summary["config_comparison"] = f"{config_cmp.get('status')}: {config_cmp.get('reason')}"
+
     return summary
 
 
 # --------------------------------------------------------------------------- #
 # Per-device orchestration
 # --------------------------------------------------------------------------- #
-def process_device(host: str, creds: DeviceCredentials, change_record: str) -> DeviceResult:
+def process_device(
+    host: str,
+    creds: DeviceCredentials,
+    change_record: str,
+    connect_retries: int = DEFAULT_CONNECT_RETRIES,
+    retry_delay: float = DEFAULT_RETRY_DELAY_SECONDS,
+    out_dir: str = ".",
+    legacy_dir: Optional[str] = None,
+    keep_secrets: bool = False,
+) -> DeviceResult:
     """Connect to *host*, run pre- or post-upgrade checks, and persist results.
 
-    Output filenames follow the pattern:
+    All files are written to *out_dir* (the change folder):
         <change_record>_<hostname>_pre_check.json
         <change_record>_<hostname>_post_check.json
         <change_record>_<hostname>_comparison.json
+        <change_record>_<hostname>_<phase>_running_config.xml
+        <change_record>_<hostname>_<phase>_merged_config.xml
+        <change_record>_<hostname>_config_diff.json / .txt
 
     The presence of the pre-check file determines which phase is executed.
+    *legacy_dir* is the folder files used to be written to; a pre-check found
+    there (but not in *out_dir*) is reported so it is not silently ignored.
     """
     result = DeviceResult(host=host, change_record=change_record)
     try:
-        fw = connect_firewall(host, creds)
+        fw = connect_firewall(host, creds, retries=connect_retries, retry_delay=retry_delay)
         hostname = fw.hostname or host
 
         # Build the shared file prefix from the change record + device hostname.
         # e.g. "CHG0012345_fw1-dallas"
         file_prefix = f"{change_record}_{hostname}"
-        pre_path = f"{file_prefix}_pre_check.json"
+        pre_path = device_file(out_dir, file_prefix, "_pre_check.json")
+
+        if legacy_dir is not None and not os.path.isfile(pre_path):
+            legacy_pre = device_file(legacy_dir, file_prefix, "_pre_check.json")
+            if os.path.isfile(legacy_pre):
+                logger.warning(
+                    "[%s] Found a pre-check in the old location '%s'. Output files are "
+                    "now kept in '%s' - this run will be treated as a PRE-check. To use "
+                    "the old file as the pre-check, move it into that folder first "
+                    "(it must have schema_version %s).",
+                    hostname, legacy_pre, out_dir, SCHEMA_VERSION,
+                )
 
         # Log which change record / prefix is in use for full traceability.
         logger.info(
@@ -1012,6 +1284,11 @@ def process_device(host: str, creds: DeviceCredentials, change_record: str) -> D
             )
             result.phase = "pre"
             pre_state = collect_state(fw, proxy, check_executor)
+            if CONFIG_EXPORT_ENABLED:
+                logger.info("[%s] Exporting running and merged configuration...", hostname)
+                pre_state["metadata"]["config_export"] = save_config_exports(
+                    fw, out_dir, file_prefix, "pre", keep_secrets
+                )
             save_json(pre_state, pre_path)
             result.pre_file = pre_path
             result.success = True
@@ -1044,7 +1321,12 @@ def process_device(host: str, creds: DeviceCredentials, change_record: str) -> D
                 )
 
             post_state = collect_state(fw, proxy, check_executor)
-            post_path = f"{file_prefix}_post_check.json"
+            if CONFIG_EXPORT_ENABLED:
+                logger.info("[%s] Exporting running and merged configuration...", hostname)
+                post_state["metadata"]["config_export"] = save_config_exports(
+                    fw, out_dir, file_prefix, "post", keep_secrets
+                )
+            post_path = device_file(out_dir, file_prefix, "_post_check.json")
             save_json(post_state, post_path)
             result.post_file = post_path
 
@@ -1058,7 +1340,11 @@ def process_device(host: str, creds: DeviceCredentials, change_record: str) -> D
                 )
 
             comparison = compare_states(pre_state, post_state)
-            comparison_path = f"{file_prefix}_comparison.json"
+            if CONFIG_EXPORT_ENABLED:
+                comparison["config_comparison"] = compare_configs(
+                    out_dir, file_prefix, pre_state, post_state
+                )
+            comparison_path = device_file(out_dir, file_prefix, "_comparison.json")
             save_json(comparison, comparison_path)
             result.comparison_file = comparison_path
 
@@ -1073,6 +1359,13 @@ def process_device(host: str, creds: DeviceCredentials, change_record: str) -> D
                 "[%s] Full comparison detail saved to '%s'.", hostname, comparison_path
             )
 
+    except FirewallUnreachableError as exc:
+        result.phase = "unreachable"
+        result.success = False
+        result.error = str(exc)
+        logger.error(
+            "[%s] CONNECTION FAILED - %s. Skipping to the next firewall.", host, exc
+        )
     except (ConnectionError, PermissionError, RuntimeError) as exc:
         result.phase = "failed"
         result.success = False
@@ -1149,7 +1442,48 @@ def parse_args() -> argparse.Namespace:
         default="auto",
         help="Default theme for the generated HTML report (default: auto).",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--connect-retries",
+        type=int,
+        default=DEFAULT_CONNECT_RETRIES,
+        metavar="N",
+        help=(
+            "Times to retry a firewall that does not respond before moving to the "
+            f"next one (default: {DEFAULT_CONNECT_RETRIES}, i.e. "
+            f"{DEFAULT_CONNECT_RETRIES + 1} attempts). Authentication errors are not retried."
+        ),
+    )
+    parser.add_argument(
+        "--retry-delay",
+        type=float,
+        default=DEFAULT_RETRY_DELAY_SECONDS,
+        metavar="SECONDS",
+        help=f"Seconds to wait between connection attempts (default: {DEFAULT_RETRY_DELAY_SECONDS}).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=".",
+        metavar="PATH",
+        help=(
+            "Base folder for output. Files are written to <PATH>/<change_record>/, "
+            "which is created if needed (default: current folder)."
+        ),
+    )
+    parser.add_argument(
+        "--keep-secrets",
+        action="store_true",
+        help=(
+            "Save the running-config backup UNMASKED so it can be imported for a "
+            "restore. The file then contains password hashes and keys - store it "
+            "securely. The merged config is always masked."
+        ),
+    )
+    args = parser.parse_args()
+    if args.connect_retries < 0:
+        parser.error("--connect-retries must be 0 or greater.")
+    if args.retry_delay < 0:
+        parser.error("--retry-delay must be 0 or greater.")
+    return args
 
 
 def main() -> None:
@@ -1158,6 +1492,18 @@ def main() -> None:
     # Collect the change record number first — it drives the output filenames
     # and determines which phase (pre vs. post) is executed for each device.
     change_record = collect_change_record(cli_value=args.change_record)
+
+    # Create the change folder before anything else - if it can't be
+    # created there is no point connecting to the firewalls.
+    try:
+        change_dir = prepare_change_dir(args.output_dir, change_record)
+    except OSError as exc:
+        logger.error(
+            "Cannot create output folder '%s': %s",
+            os.path.join(args.output_dir, change_record), exc,
+        )
+        sys.exit(1)
+    logger.info("Output folder: %s", os.path.abspath(change_dir))
 
     inventory = resolve_inventory(args)
     creds = collect_credentials()
@@ -1171,7 +1517,18 @@ def main() -> None:
 
     results: List[DeviceResult] = []
     for host in inventory:
-        results.append(process_device(host, creds, change_record))
+        results.append(
+            process_device(
+                host,
+                creds,
+                change_record,
+                connect_retries=args.connect_retries,
+                retry_delay=args.retry_delay,
+                out_dir=change_dir,
+                legacy_dir=".",  # files were written to the working folder before
+                keep_secrets=args.keep_secrets,
+            )
+        )
 
     logger.info("==================== RUN COMPLETE ====================")
     succeeded = [r for r in results if r.success]
@@ -1193,11 +1550,24 @@ def main() -> None:
             f" error={r.error}" if r.error else "",
         )
 
+    # Call out firewalls that never responded so they are not missed in the
+    # rest of the output - they have no pre/post data for this run.
+    unreachable = [r for r in results if r.phase == "unreachable"]
+    if unreachable:
+        logger.error(
+            "CONNECTION ERRORS: %d firewall(s) did not respond after %d attempt(s) "
+            "and were skipped:",
+            len(unreachable),
+            args.connect_retries + 1,
+        )
+        for r in unreachable:
+            logger.error("   ! %s - %s", r.host, r.error)
+
     # Build the combined HTML report once every device is done, but only if
     # this run actually produced at least one *_comparison.json.
     new_comparisons = [r for r in results if r.success and r.phase == "post" and r.comparison_file]
     if new_comparisons and not args.no_html_report:
-        generate_change_report(change_record, theme=args.report_theme)
+        generate_change_report(change_record, theme=args.report_theme, directory=change_dir)
     elif not new_comparisons:
         logger.info("No comparison files produced this run - HTML report not generated.")
 
