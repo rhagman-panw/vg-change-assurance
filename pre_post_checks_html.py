@@ -343,35 +343,40 @@ class DeviceResult:
 # --------------------------------------------------------------------------- #
 # Inventory handling
 # --------------------------------------------------------------------------- #
+# Column names that mark the first row of an inventory CSV as a header.
+# Matched case-insensitively; the first name found picks the host column.
+INVENTORY_HEADER_NAMES = ("host", "hostname", "ip", "device", "address")
+
+
 def load_inventory_from_csv(path: str) -> List[str]:
     """Read a list of hosts/IPs from a CSV file.
 
-    Supports either a single unlabeled column, or a column explicitly
-    named 'host' / 'hostname' / 'ip'.
+    The first row is treated as a header only if one of its cells is a known
+    column name (INVENTORY_HEADER_NAMES); that column is then used. Otherwise
+    every row is data and the first column is used.
+
+    csv.Sniffer is deliberately not used: its header/delimiter guesses are
+    based on character patterns and are unreliable for a single column of
+    hosts (it drops the first host, or raises "Could not determine delimiter").
     """
-    hosts: List[str] = []
     with open(path, newline="", encoding="utf-8-sig") as fh:
-        sample = fh.read(2048)
-        fh.seek(0)
-        has_header = csv.Sniffer().has_header(sample) if sample.strip() else False
-        reader = csv.reader(fh)
-        rows = list(reader)
+        rows = [row for row in csv.reader(fh) if any(c.strip() for c in row)]
 
     if not rows:
-        return hosts
+        return []
 
     start_idx = 0
     col_idx = 0
-    if has_header:
-        header = [c.strip().lower() for c in rows[0]]
-        for candidate in ("host", "hostname", "ip", "device", "address"):
-            if candidate in header:
-                col_idx = header.index(candidate)
-                break
-        start_idx = 1
+    header = [c.strip().lower() for c in rows[0]]
+    for candidate in INVENTORY_HEADER_NAMES:
+        if candidate in header:
+            col_idx = header.index(candidate)
+            start_idx = 1
+            break
 
+    hosts: List[str] = []
     for row in rows[start_idx:]:
-        if not row:
+        if col_idx >= len(row):
             continue
         value = row[col_idx].strip()
         if value:

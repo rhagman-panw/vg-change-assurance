@@ -145,6 +145,16 @@ fw1.example.com
 10.0.0.1
 ```
 
+The first row is treated as a header **only** if one of its cells is one of those names (any capitalisation). Otherwise every row is a device and the first column is used, so this works too:
+
+```csv
+192.168.4.16
+10.0.0.1
+fw-edge-01
+```
+
+Blank lines are ignored. Rows that don't have the selected column are skipped. To check the loader, run `python -m unittest test_inventory_csv -v`.
+
 ### Typical change workflow
 
 1. **Before the upgrade:** run the script with the change record. The `CHG0012345` folder is created and each device gets a `*_pre_check.json` plus its pre-change config files.
