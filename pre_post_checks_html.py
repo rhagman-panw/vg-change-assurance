@@ -140,7 +140,7 @@ logger = logging.getLogger("panos_upgrade_assurance")
 # Static fallback inventory - edit directly if you don't want to use a CSV
 # --------------------------------------------------------------------------- #
 STATIC_INVENTORY: List[str] = [
-    # "192.168.1.1",
+     "192.168.4.16",
     # "fw2.example.com",
     # "10.0.0.1",
 ]
@@ -1123,8 +1123,8 @@ def compare_states(pre_state: Dict[str, Any], post_state: Dict[str, Any]) -> Dic
                     left_snapshot=pre_snapshot,
                     right_snapshot=post_snapshot,
                 )
-                comparison["native_snapshot_comparison"] = snap_compare.compare_snapshots(
-                    reports=reports
+                comparison["native_snapshot_comparison"] = apply_count_change_policy(
+                    snap_compare.compare_snapshots(reports=reports)
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.exception("SnapshotCompare failed: %s", exc)
@@ -1145,6 +1145,34 @@ def compare_states(pre_state: Dict[str, Any], post_state: Dict[str, Any]) -> Dic
     )
 
     return comparison
+
+
+def apply_count_change_policy(native: Dict[str, Any]) -> Dict[str, Any]:
+    """Make the count-change threshold decide pass/fail for areas that have one.
+
+    SnapshotCompare fails an area when *any* entry is missing, added or
+    changed, even if ``count_change_threshold`` is set and the change is
+    within it (the threshold is just one more sub-check). For areas that have
+    a ``count_change_percentage`` result, the area's top-level ``passed`` is
+    set to that result instead. The missing/added/changed details are kept
+    unchanged so the report still shows exactly what changed.
+
+    The library's original verdict is kept as ``strict_passed`` and the rule
+    used is recorded as ``pass_fail_basis``. The dict is modified in place
+    and also returned.
+    """
+    if not isinstance(native, dict):
+        return native
+    for result in native.values():
+        if not isinstance(result, dict):
+            continue
+        count = result.get("count_change_percentage")
+        if not isinstance(count, dict) or not isinstance(count.get("passed"), bool):
+            continue
+        result["strict_passed"] = result.get("passed")
+        result["passed"] = count["passed"]
+        result["pass_fail_basis"] = "count_change_percentage"
+    return native
 
 
 def diff_dict(

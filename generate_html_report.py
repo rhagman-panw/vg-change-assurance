@@ -197,9 +197,43 @@ def normalise_checks(block: Any) -> Dict[str, Any]:
     return block
 
 
+# Readiness checks that do not apply to every device. panos-upgrade-assurance
+# reports these as ERROR, but the reason shows the feature is simply not in use:
+#   * "ha"       - the firewall is standalone (not a member of an HA pair);
+#   * "panorama" - the firewall is managed by Strata Cloud Manager, so
+#                  "show panorama-status" returns a cloud-management notice.
+READINESS_NOT_APPLICABLE = {
+    "ha": (
+        ("not a member of an ha pair", "Not applicable - the device is not a member of an HA pair."),
+    ),
+    "panorama": (
+        ("cloud management is enabled", "Not applicable - the device uses cloud management, not Panorama."),
+    ),
+}
+
+
+def readiness_not_applicable_reason(name: str, entry: Any) -> Optional[str]:
+    """Explain why readiness check *name* does not apply, or return None."""
+    if not isinstance(entry, dict) or entry.get("state") is True:
+        return None
+    reason = str(entry.get("reason") or "").lower()
+    for needle, explanation in READINESS_NOT_APPLICABLE.get(name, ()):
+        if needle in reason:
+            return explanation
+    return None
+
+
+def readiness_status(name: str, entry: Any) -> str:
+    if entry is None:
+        return NA
+    if readiness_not_applicable_reason(name, entry):
+        return NOT_APPLICABLE
+    return check_status(entry)
+
+
 def render_check_pair(name: str, pre: Any, post: Any, has_post: bool) -> Tuple[str, str]:
-    pre_s = check_status(pre) if pre is not None else NA
-    post_s = check_status(post) if post is not None else NA
+    pre_s = readiness_status(name, pre)
+    post_s = readiness_status(name, post)
     overall = post_s if has_post else pre_s
     if has_post and pre is not None and post is None:
         overall = ERROR  # check disappeared in post run
@@ -219,13 +253,13 @@ def render_check_pair(name: str, pre: Any, post: Any, has_post: bool) -> Tuple[s
             continue
         reason = entry.get("reason") if isinstance(entry, dict) else entry
         raw_status = entry.get("status", "") if isinstance(entry, dict) else ""
-        rows.append(
-            [
-                esc(label),
-                f"{badge(st)} <code>{esc(raw_status)}</code>",
-                fmt_value(reason) if reason else muted("No issues reported."),
-            ]
-        )
+        if st == NOT_APPLICABLE:
+            detail = esc(readiness_not_applicable_reason(name, entry))
+            if reason:
+                detail += f'<p class="muted">Device response: {esc(reason)}</p>'
+        else:
+            detail = fmt_value(reason) if reason else muted("No issues reported.")
+        rows.append([esc(label), f"{badge(st)} <code>{esc(raw_status)}</code>", detail])
     body = table(["Run", "Status", "Reason / detail"], rows)
     return details(name, overall, body, extra=extra, top_level=True), overall
 
@@ -396,12 +430,39 @@ def section_capture(pre_state: Dict, post_state: Optional[Dict]) -> Tuple[str, L
 # --------------------------------------------------------------------------- #
 # Section: native snapshot comparison
 # --------------------------------------------------------------------------- #
-def render_key_list(title: str, keys: List[Any]) -> str:
+def threshold_verdict(node: Any) -> Optional[bool]:
+    """For an area compared with a ``count_change_threshold``, return the
+    count-change result (which decides pass/fail); otherwise None.
+
+    Comparison files written before this rule existed still carry the
+    library's strict verdict in ``passed``, so the rule is applied here too.
+    """
+    if not isinstance(node, dict):
+        return None
+    count = node.get("count_change_percentage")
+    if isinstance(count, dict) and isinstance(count.get("passed"), bool):
+        return count["passed"]
+    return None
+
+
+def area_status(result: Any) -> str:
+    """Status of one top-level snapshot comparison area."""
+    if result is None:
+        return NA
+    if not isinstance(result, dict):
+        return INFO
+    verdict = threshold_verdict(result)
+    passed = verdict if verdict is not None else result.get("passed")
+    return PASS if passed is True else FAIL if passed is False else INFO
+
+
+def render_key_list(title: str, keys: List[Any], soft: bool = False) -> str:
     lis = "".join(f"<li><code>{esc(k)}</code></li>" for k in keys)
-    return f'<div class="diffblock fail"><h4>{esc(title)} ({len(keys)})</h4><ul>{lis}</ul></div>'
+    cls = "info" if soft else "fail"
+    return f'<div class="diffblock {cls}"><h4>{esc(title)} ({len(keys)})</h4><ul>{lis}</ul></div>'
 
 
-def render_changed(raw: Dict[str, Any], depth: int) -> str:
+def render_changed(raw: Dict[str, Any], depth: int, soft: bool = False) -> str:
     leaf_rows, nested = [], []
     for key, val in raw.items():
         if isinstance(val, dict) and ("left_snap" in val or "right_snap" in val):
@@ -413,16 +474,26 @@ def render_changed(raw: Dict[str, Any], depth: int) -> str:
                 ]
             )
         else:
-            nested.append(render_compare_node(key, val, depth + 1))
+            nested.append(render_compare_node(key, val, depth + 1, soft=soft))
     out = ""
     if leaf_rows:
-        out += '<div class="diffblock fail"><h4>Changed values</h4>'
+        out += f'<div class="diffblock {"info" if soft else "fail"}"><h4>Changed values</h4>'
         out += table(["Property", "Pre-check", "Post-check"], leaf_rows) + "</div>"
     out += "".join(nested)
     return out
 
 
-def render_compare_node(name: str, node: Any, depth: int = 0) -> str:
+# Keys added by pre_post_checks_html.apply_count_change_policy(); shown in a
+# note rather than as raw data.
+POLICY_KEYS = ("strict_passed", "pass_fail_basis")
+
+
+def render_compare_node(name: str, node: Any, depth: int = 0, soft: bool = False) -> str:
+    """Render one comparison node.
+
+    ``soft`` is set for nodes under an area that passed on its count-change
+    threshold: their differences are shown as information, not failures.
+    """
     top = depth == 0
     if node is None:
         return details(
@@ -437,24 +508,36 @@ def render_compare_node(name: str, node: Any, depth: int = 0) -> str:
     if not isinstance(node, dict):
         return details(name, INFO, fmt_value(node), top_level=top)
 
-    passed = node.get("passed")
-    status = PASS if passed is True else FAIL if passed is False else INFO
+    verdict = threshold_verdict(node) if top else None
+    if top:
+        status = area_status(node)
+    else:
+        passed = node.get("passed")
+        status = PASS if passed is True else (INFO if soft else FAIL) if passed is False else INFO
+
+    # Differences exist but the area passed because the count change is within
+    # the threshold: show them as information.
+    has_diffs = any(
+        isinstance(node.get(k), dict) and node[k].get(f) for k, f in
+        (("missing", "missing_keys"), ("added", "added_keys"), ("changed", "changed_raw"))
+    )
+    soft = soft or (verdict is True and has_diffs)
 
     parts: List[str] = []
     metric_rows: List[List[str]] = []
     for key, val in node.items():
-        if key == "passed":
+        if key == "passed" or key in POLICY_KEYS:
             continue
         if key == "missing" and isinstance(val, dict):
             if val.get("missing_keys"):
-                parts.append(render_key_list("Missing in post-check", val["missing_keys"]))
+                parts.append(render_key_list("Missing in post-check", val["missing_keys"], soft))
         elif key == "added" and isinstance(val, dict):
             if val.get("added_keys"):
-                parts.append(render_key_list("Added in post-check", val["added_keys"]))
+                parts.append(render_key_list("Added in post-check", val["added_keys"], soft))
         elif key == "changed" and isinstance(val, dict):
             raw = val.get("changed_raw") or {}
             if raw:
-                parts.append(render_changed(raw, depth))
+                parts.append(render_changed(raw, depth, soft))
         elif isinstance(val, dict) and "change_percentage" in val:
             m_status = PASS if val.get("passed") is True else FAIL if val.get("passed") is False else INFO
             metric_rows.append(
@@ -470,12 +553,26 @@ def render_compare_node(name: str, node: Any, depth: int = 0) -> str:
 
     if metric_rows:
         parts.insert(0, table(["Metric", "Change", "Allowed threshold", "Result"], metric_rows))
+    extra = ""
+    if verdict is not None and has_diffs:
+        count = node["count_change_percentage"]
+        outcome = "within" if verdict else "exceeds"
+        parts.insert(
+            0,
+            muted(
+                f"Pass/fail is based on the count change: {count.get('change_percentage')}% "
+                f"{outcome} the allowed {count.get('change_threshold')}%. "
+                "The individual differences are listed below for review."
+            ),
+        )
+        if verdict:
+            extra = '<span class="flag">changes within threshold</span>'
     if not parts:
         parts.append(muted("No differences between pre- and post-check."))
 
     # Nested failing nodes open automatically so expanding a failed area
     # immediately reveals the full path down to the changed values.
-    return details(name, status, "".join(parts), open_=(not top and status == FAIL), top_level=top)
+    return details(name, status, "".join(parts), open_=(not top and status == FAIL), extra=extra, top_level=top)
 
 
 def section_comparison(
@@ -495,12 +592,7 @@ def section_comparison(
     items, statuses = [], []
     for area, result in native.items():
         items.append(render_compare_node(area, result))
-        statuses.append(
-            NA if result is None
-            else PASS if isinstance(result, dict) and result.get("passed") is True
-            else FAIL if isinstance(result, dict) and result.get("passed") is False
-            else INFO
-        )
+        statuses.append(area_status(result))
 
     # Areas that were requested but not compared (no data on one or both sides).
     pre_snap = normalise_checks(pre_state.get("state_snapshot"))
