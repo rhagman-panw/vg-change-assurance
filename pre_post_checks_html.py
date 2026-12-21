@@ -343,35 +343,40 @@ class DeviceResult:
 # --------------------------------------------------------------------------- #
 # Inventory handling
 # --------------------------------------------------------------------------- #
+# Column names that mark the first row of an inventory CSV as a header.
+# Matched case-insensitively; the first name found picks the host column.
+INVENTORY_HEADER_NAMES = ("host", "hostname", "ip", "device", "address")
+
+
 def load_inventory_from_csv(path: str) -> List[str]:
     """Read a list of hosts/IPs from a CSV file.
 
-    Supports either a single unlabeled column, or a column explicitly
-    named 'host' / 'hostname' / 'ip'.
+    The first row is treated as a header only if one of its cells is a known
+    column name (INVENTORY_HEADER_NAMES); that column is then used. Otherwise
+    every row is data and the first column is used.
+
+    csv.Sniffer is deliberately not used: its header/delimiter guesses are
+    based on character patterns and are unreliable for a single column of
+    hosts (it drops the first host, or raises "Could not determine delimiter").
     """
-    hosts: List[str] = []
     with open(path, newline="", encoding="utf-8-sig") as fh:
-        sample = fh.read(2048)
-        fh.seek(0)
-        has_header = csv.Sniffer().has_header(sample) if sample.strip() else False
-        reader = csv.reader(fh)
-        rows = list(reader)
+        rows = [row for row in csv.reader(fh) if any(c.strip() for c in row)]
 
     if not rows:
-        return hosts
+        return []
 
     start_idx = 0
     col_idx = 0
-    if has_header:
-        header = [c.strip().lower() for c in rows[0]]
-        for candidate in ("host", "hostname", "ip", "device", "address"):
-            if candidate in header:
-                col_idx = header.index(candidate)
-                break
-        start_idx = 1
+    header = [c.strip().lower() for c in rows[0]]
+    for candidate in INVENTORY_HEADER_NAMES:
+        if candidate in header:
+            col_idx = header.index(candidate)
+            start_idx = 1
+            break
 
+    hosts: List[str] = []
     for row in rows[start_idx:]:
-        if not row:
+        if col_idx >= len(row):
             continue
         value = row[col_idx].strip()
         if value:
@@ -1124,7 +1129,9 @@ def compare_states(pre_state: Dict[str, Any], post_state: Dict[str, Any]) -> Dic
                     right_snapshot=post_snapshot,
                 )
                 comparison["native_snapshot_comparison"] = apply_count_change_policy(
-                    snap_compare.compare_snapshots(reports=reports)
+                    snap_compare.compare_snapshots(reports=reports),
+                    pre_snapshot,
+                    post_snapshot,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.exception("SnapshotCompare failed: %s", exc)
@@ -1147,29 +1154,90 @@ def compare_states(pre_state: Dict[str, Any], post_state: Dict[str, Any]) -> Dic
     return comparison
 
 
-def apply_count_change_policy(native: Dict[str, Any]) -> Dict[str, Any]:
-    """Make the count-change threshold decide pass/fail for areas that have one.
+def snapshot_entry_count(area: str, snap: Any) -> Optional[int]:
+    """Number of entries in a captured snapshot. ARE route areas are nested
+    per logical router ({lr: {route: ...}}), so their routes are summed."""
+    if not isinstance(snap, (dict, list)):
+        return None
+    if area in ARE_ROUTING_AREAS and isinstance(snap, dict) and snap and all(
+        isinstance(v, (dict, list)) for v in snap.values()
+    ):
+        return sum(len(v) for v in snap.values())
+    return len(snap)
 
-    SnapshotCompare fails an area when *any* entry is missing, added or
-    changed, even if ``count_change_threshold`` is set and the change is
-    within it (the threshold is just one more sub-check). For areas that have
-    a ``count_change_percentage`` result, the area's top-level ``passed`` is
-    set to that result instead. The missing/added/changed details are kept
-    unchanged so the report still shows exactly what changed.
 
-    The library's original verdict is kept as ``strict_passed`` and the rule
-    used is recorded as ``pass_fail_basis``. The dict is modified in place
-    and also returned.
+def net_count_change_percentage(pre_count: int, post_count: int) -> float:
+    """Change in the total number of entries, as a percentage of the pre count.
+
+    |post - pre| / pre * 100, rounded to 2 places. 0 when both are empty and
+    100 when entries appear where there were none.
+    """
+    if pre_count == 0:
+        return 0.0 if post_count == 0 else 100.0
+    return round(abs(post_count - pre_count) / pre_count * 100, 2)
+
+
+def apply_count_change_policy(
+    native: Dict[str, Any],
+    pre_snapshot: Optional[Dict[str, Any]] = None,
+    post_snapshot: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Apply the count-change threshold rule to areas that have one.
+
+    panos-upgrade-assurance has two behaviours we do not want for
+    ``count_change_threshold`` areas:
+
+    * it fails the area when *any* entry is missing, added or changed, even
+      if the change is within the threshold; and
+    * its percentage is (added + missing + changed) / pre entries - i.e.
+      churn, not the change in size of the table.
+
+    For every area with a ``count_change_percentage`` result:
+
+    * when the captured pre/post snapshots are available, the percentage is
+      recalculated from the TOTAL entry counts (net_count_change_percentage)
+      and compared with the same threshold. ``pre_count``, ``post_count`` and
+      ``method`` ("net_entry_count") are recorded; the library's values are
+      kept as ``library_change_percentage`` / ``library_passed``;
+    * the area's top-level ``passed`` is set to that threshold result. The
+      library's original verdict is kept as ``strict_passed`` and the rule
+      used is recorded as ``pass_fail_basis``.
+
+    The missing / added / changed details are left untouched so the report
+    can still list exactly what changed. The dict is modified in place and
+    also returned. Calling it again on an already-processed result is safe.
     """
     if not isinstance(native, dict):
         return native
-    for result in native.values():
+
+    def captured(snapshot: Optional[Dict[str, Any]], area: str) -> Any:
+        entry = (snapshot or {}).get(area) if isinstance(snapshot, dict) else None
+        return entry.get("snapshot") if isinstance(entry, dict) else None
+
+    for area, result in native.items():
         if not isinstance(result, dict):
             continue
         count = result.get("count_change_percentage")
         if not isinstance(count, dict) or not isinstance(count.get("passed"), bool):
             continue
-        result["strict_passed"] = result.get("passed")
+
+        pre_count = snapshot_entry_count(area, captured(pre_snapshot, area))
+        post_count = snapshot_entry_count(area, captured(post_snapshot, area))
+        threshold = count.get("change_threshold")
+        if pre_count is not None and post_count is not None and isinstance(threshold, (int, float)):
+            if count.get("method") != "net_entry_count":
+                count["library_change_percentage"] = count.get("change_percentage")
+                count["library_passed"] = count.get("passed")
+            pct = net_count_change_percentage(pre_count, post_count)
+            count.update(
+                change_percentage=pct,
+                passed=pct <= float(threshold),
+                pre_count=pre_count,
+                post_count=post_count,
+                method="net_entry_count",
+            )
+
+        result.setdefault("strict_passed", result.get("passed"))
         result["passed"] = count["passed"]
         result["pass_fail_basis"] = "count_change_percentage"
     return native

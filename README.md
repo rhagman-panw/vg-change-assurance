@@ -145,6 +145,16 @@ fw1.example.com
 10.0.0.1
 ```
 
+The first row is treated as a header **only** if one of its cells is one of those names (any capitalisation). Otherwise every row is a device and the first column is used, so this works too:
+
+```csv
+192.168.4.16
+10.0.0.1
+fw-edge-01
+```
+
+Blank lines are ignored. Rows that don't have the selected column are skipped. To check the loader, run `python -m unittest test_inventory_csv -v`.
+
 ### Typical change workflow
 
 1. **Before the upgrade:** run the script with the change record. The `CHG0012345` folder is created and each device gets a `*_pre_check.json` plus its pre-change config files.
@@ -261,7 +271,7 @@ Comparison options for each area:
 
 | Key | Applies to | Meaning |
 |---|---|---|
-| `count_change_threshold` | Most areas | Fail only if more than this percentage of entries were added, removed or changed. When set, this percentage alone decides pass/fail for the area; individual differences within the threshold are still listed in the report as information. |
+| `count_change_threshold` | Most areas | Fail only if the **total number of entries** changed by more than this percentage: `abs(post - pre) / pre × 100`. When set, this alone decides pass/fail for the area. Entries that were added, missing or changed are still listed in the report, but do not affect the percentage. |
 | `properties` | Most areas | Keys to include or exclude (`"!key"` excludes). If you list any key **without** `!`, only the listed keys are compared. |
 | `thresholds` | `session_stats` only | Allowed percentage change per metric, e.g. `[{"num-active": 10}]`. **Without this, `session_stats` comparison returns no result.** |
 
@@ -276,7 +286,16 @@ SNAPSHOT_REPORT_CONFIG = {
 }
 ```
 
-> **Note:** `panos-upgrade-assurance` on its own fails an area when *any* entry is missing, added or changed, even if the change is within `count_change_threshold`. `apply_count_change_policy()` in `pre_post_checks_html.py` changes this: for areas with a threshold, the area's `passed` is set to the count-change result. The library's original verdict is kept in the comparison JSON as `strict_passed`, and the rule used as `pass_fail_basis`. The HTML report applies the same rule to comparison files written before this change.
+> **Note:** `panos-upgrade-assurance` on its own (a) fails an area when *any* entry is missing, added or changed, even if the change is within `count_change_threshold`, and (b) calculates the percentage as `(added + missing + changed) / pre entries`, so one entry replaced by another counts as a change. `apply_count_change_policy()` in `pre_post_checks_html.py` replaces both: the percentage is recalculated from the total entry counts before and after (ARE routes are counted across all logical routers), and the area's `passed` is set to that threshold result.
+>
+> In the comparison JSON, `count_change_percentage` then holds the net result plus `pre_count`, `post_count` and `method: "net_entry_count"`. The library's figures are kept as `library_change_percentage` / `library_passed`, and its overall verdict as `strict_passed`. The HTML report recalculates older comparison files from the pre/post snapshots in the same way.
+
+**Increase / drop in the report.** Change percentages have no sign, so the report shows the direction in a **Pre → Post** column for every threshold metric:
+
+- **Count-threshold areas** (`arp_table`, `routes`, `are_routes`, ...) show the number of entries before and after, e.g. `11 → 10 ▼ Drop (-1)`, plus how many entries were missing, added or changed. The area header also shows the net movement (e.g. `▼ 11 → 10 entries`). Entries replaced one-for-one leave the count unchanged and show **No net change** with 0%, while the replaced entries are still listed.
+- **`session_stats` thresholds** show each metric's value before and after, e.g. `num-active 100 → 50 ▼ Drop (-50)`.
+
+Increases are shown in blue and drops in orange. Pass/fail is not affected: it is still decided by the change percentage against the threshold.
 
 ### `SNAPSHOT_IGNORE_KEYS`
 

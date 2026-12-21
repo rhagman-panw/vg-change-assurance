@@ -430,28 +430,69 @@ def section_capture(pre_state: Dict, post_state: Optional[Dict]) -> Tuple[str, L
 # --------------------------------------------------------------------------- #
 # Section: native snapshot comparison
 # --------------------------------------------------------------------------- #
-def threshold_verdict(node: Any) -> Optional[bool]:
-    """For an area compared with a ``count_change_threshold``, return the
-    count-change result (which decides pass/fail); otherwise None.
+def net_count_change_percentage(pre_count: int, post_count: int) -> float:
+    """Change in the total number of entries, as a percentage of the pre count.
 
-    Comparison files written before this rule existed still carry the
-    library's strict verdict in ``passed``, so the rule is applied here too.
+    Must match pre_post_checks_html.net_count_change_percentage (this module
+    is standard-library only, so the formula is duplicated, and a test checks
+    the two agree).
+    """
+    if pre_count == 0:
+        return 0.0 if post_count == 0 else 100.0
+    return round(abs(post_count - pre_count) / pre_count * 100, 2)
+
+
+def effective_count_result(
+    node: Any, pre_data: Any = None, post_data: Any = None, area: str = ""
+) -> Optional[Dict[str, Any]]:
+    """The count-change threshold result that decides pass/fail, or None if
+    the area has no ``count_change_threshold``.
+
+    The percentage is the change in the TOTAL number of entries between pre
+    and post. In order of preference:
+      1. recomputed from the captured pre/post snapshots;
+      2. the net result stored by pre_post_checks_html.apply_count_change_policy;
+      3. the library's stored result (older files without snapshot data).
+    Returns a dict with passed, change_percentage, change_threshold,
+    pre_count, post_count (counts may be None) and method.
     """
     if not isinstance(node, dict):
         return None
     count = node.get("count_change_percentage")
-    if isinstance(count, dict) and isinstance(count.get("passed"), bool):
-        return count["passed"]
-    return None
+    if not isinstance(count, dict) or not isinstance(count.get("passed"), bool):
+        return None
+
+    threshold = count.get("change_threshold")
+    pre_count = snapshot_entry_count(area, pre_data)
+    post_count = snapshot_entry_count(area, post_data)
+    if pre_count is not None and post_count is not None and isinstance(threshold, (int, float)):
+        pct = net_count_change_percentage(pre_count, post_count)
+        return {
+            "passed": pct <= float(threshold), "change_percentage": pct,
+            "change_threshold": threshold, "pre_count": pre_count,
+            "post_count": post_count, "method": "net_entry_count",
+        }
+    return {
+        "passed": count["passed"], "change_percentage": count.get("change_percentage"),
+        "change_threshold": threshold, "pre_count": count.get("pre_count"),
+        "post_count": count.get("post_count"), "method": count.get("method", "library"),
+    }
 
 
-def area_status(result: Any) -> str:
+def threshold_verdict(node: Any, pre_data: Any = None, post_data: Any = None, area: str = "") -> Optional[bool]:
+    """For an area compared with a ``count_change_threshold``, return the
+    net-count threshold result (which decides pass/fail); otherwise None."""
+    result = effective_count_result(node, pre_data, post_data, area)
+    return result["passed"] if result else None
+
+
+def area_status(result: Any, pre_data: Any = None, post_data: Any = None, area: str = "") -> str:
     """Status of one top-level snapshot comparison area."""
     if result is None:
         return NA
     if not isinstance(result, dict):
         return INFO
-    verdict = threshold_verdict(result)
+    verdict = threshold_verdict(result, pre_data, post_data, area)
     passed = verdict if verdict is not None else result.get("passed")
     return PASS if passed is True else FAIL if passed is False else INFO
 
@@ -487,12 +528,82 @@ def render_changed(raw: Dict[str, Any], depth: int, soft: bool = False) -> str:
 # note rather than as raw data.
 POLICY_KEYS = ("strict_passed", "pass_fail_basis")
 
+# Direction of a threshold metric between pre- and post-check.
+#
+# Change percentages carry no sign:
+#   * count thresholds = |post entries - pre entries| / pre entries
+#     (net_count_change_percentage);
+#   * metric thresholds (session_stats) = |pre - post| / larger value.
+# The direction is therefore worked out from the pre/post values themselves.
+INCREASE, DROP, NO_CHANGE = "increase", "drop", "no_change"
+DIRECTION_LABEL = {INCREASE: "\u25b2 Increase", DROP: "\u25bc Drop", NO_CHANGE: "No net change"}
 
-def render_compare_node(name: str, node: Any, depth: int = 0, soft: bool = False) -> str:
+
+def _number(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(str(value).strip())
+    except ValueError:
+        return None
+
+
+def fmt_num(value: float) -> str:
+    return str(int(value)) if float(value).is_integer() else f"{value:g}"
+
+
+def change_direction(pre: Any, post: Any) -> Optional[Tuple[str, float]]:
+    """Return (INCREASE | DROP | NO_CHANGE, post - pre), or None when either
+    value is missing or not numeric. Numeric strings are accepted."""
+    a, b = _number(pre), _number(post)
+    if a is None or b is None:
+        return None
+    delta = b - a
+    return (INCREASE if delta > 0 else DROP if delta < 0 else NO_CHANGE), delta
+
+
+def direction_cell(pre: Any, post: Any) -> str:
+    """Pre -> post value, plus a coloured increase / drop indicator."""
+    a, b = _number(pre), _number(post)
+    result = change_direction(pre, post)
+    if result is None or a is None or b is None:
+        return muted("Unknown - pre/post values not available.")
+    direction, delta = result
+    label = DIRECTION_LABEL[direction]
+    if direction != NO_CHANGE:
+        label += f" ({'+' if delta > 0 else '-'}{fmt_num(abs(delta))})"
+    return (
+        f"<code>{esc(fmt_num(a))} \u2192 {esc(fmt_num(b))}</code> "
+        f'<span class="dir {direction}">{esc(label)}</span>'
+    )
+
+
+def count_change_breakdown(node: Dict[str, Any]) -> str:
+    """'2 missing, 1 added, 0 changed' for a count-change area."""
+    def n(key: str, field_: str) -> int:
+        val = node.get(key)
+        return len(val.get(field_) or []) if isinstance(val, dict) else 0
+
+    return (
+        f'{n("missing", "missing_keys")} missing, {n("added", "added_keys")} added, '
+        f'{n("changed", "changed_raw")} changed'
+    )
+
+
+def render_compare_node(
+    name: str,
+    node: Any,
+    depth: int = 0,
+    soft: bool = False,
+    pre_data: Any = None,
+    post_data: Any = None,
+) -> str:
     """Render one comparison node.
 
     ``soft`` is set for nodes under an area that passed on its count-change
     threshold: their differences are shown as information, not failures.
+    ``pre_data`` / ``post_data`` are the area's captured snapshots; they are
+    used to show whether a threshold metric increased or dropped.
     """
     top = depth == 0
     if node is None:
@@ -508,9 +619,10 @@ def render_compare_node(name: str, node: Any, depth: int = 0, soft: bool = False
     if not isinstance(node, dict):
         return details(name, INFO, fmt_value(node), top_level=top)
 
-    verdict = threshold_verdict(node) if top else None
+    count_result = effective_count_result(node, pre_data, post_data, name) if top else None
+    verdict = count_result["passed"] if count_result else None
     if top:
-        status = area_status(node)
+        status = area_status(node, pre_data, post_data, name)
     else:
         passed = node.get("passed")
         status = PASS if passed is True else (INFO if soft else FAIL) if passed is False else INFO
@@ -539,10 +651,21 @@ def render_compare_node(name: str, node: Any, depth: int = 0, soft: bool = False
             if raw:
                 parts.append(render_changed(raw, depth, soft))
         elif isinstance(val, dict) and "change_percentage" in val:
+            if key == "count_change_percentage" and count_result:
+                val = count_result
             m_status = PASS if val.get("passed") is True else FAIL if val.get("passed") is False else INFO
+            if key == "count_change_percentage":
+                label = f"<code>entry count</code><br>{muted(count_change_breakdown(node))}"
+                pre_v = val.get("pre_count")
+                post_v = val.get("post_count")
+            else:
+                label = f"<code>{esc(key)}</code>"
+                pre_v = pre_data.get(key) if isinstance(pre_data, dict) else None
+                post_v = post_data.get(key) if isinstance(post_data, dict) else None
             metric_rows.append(
                 [
-                    f"<code>{esc(key)}</code>",
+                    label,
+                    direction_cell(pre_v, post_v),
                     esc(f'{val.get("change_percentage")}%'),
                     esc(f'{val.get("change_threshold")}%'),
                     badge(m_status),
@@ -552,21 +675,44 @@ def render_compare_node(name: str, node: Any, depth: int = 0, soft: bool = False
             parts.append(f"<h4>{esc(key)}</h4>{fmt_value(val)}")
 
     if metric_rows:
-        parts.insert(0, table(["Metric", "Change", "Allowed threshold", "Result"], metric_rows))
+        parts.insert(
+            0,
+            table(["Metric", "Pre \u2192 Post", "Change", "Allowed threshold", "Result"], metric_rows),
+        )
     extra = ""
-    if verdict is not None and has_diffs:
-        count = node["count_change_percentage"]
+    if count_result:
+        pre_count = count_result.get("pre_count")
+        post_count = count_result.get("post_count")
+        moved = change_direction(pre_count, post_count)
+        if moved and moved[0] != NO_CHANGE and pre_count is not None and post_count is not None:
+            arrow = "\u25b2" if moved[0] == INCREASE else "\u25bc"
+            extra += (
+                f'<span class="dir {moved[0]}">{arrow} '
+                f"{fmt_num(pre_count)} \u2192 {fmt_num(post_count)} entries</span>"
+            )
+    if count_result and has_diffs:
         outcome = "within" if verdict else "exceeds"
+        if count_result.get("method") == "net_entry_count":
+            basis = (
+                "Pass/fail is based on the change in the total number of entries "
+                f"({fmt_num(count_result['pre_count'])} \u2192 {fmt_num(count_result['post_count'])}): "
+            )
+        else:
+            basis = (
+                "Pass/fail is based on the count change reported in the comparison file "
+                "(pre/post snapshot data not available to work out the total number of entries): "
+            )
         parts.insert(
             0,
             muted(
-                f"Pass/fail is based on the count change: {count.get('change_percentage')}% "
-                f"{outcome} the allowed {count.get('change_threshold')}%. "
-                "The individual differences are listed below for review."
+                f"{basis}{count_result.get('change_percentage')}% {outcome} the allowed "
+                f"{count_result.get('change_threshold')}%. Entries that were added, missing or "
+                "changed are listed below for review; they do not affect the percentage, so "
+                "entries replaced one-for-one show no change."
             ),
         )
         if verdict:
-            extra = '<span class="flag">changes within threshold</span>'
+            extra += '<span class="flag">changes within threshold</span>'
     if not parts:
         parts.append(muted("No differences between pre- and post-check."))
 
@@ -589,10 +735,16 @@ def section_comparison(
     if "note" in native and len(native) == 1:
         return details("Snapshot comparison", SKIP, fmt_value(native["note"]), open_=True, top_level=True), [SKIP]
 
+    def snapshot_data(state: Optional[Dict], area: str) -> Any:
+        entry = normalise_checks((state or {}).get("state_snapshot")).get(area)
+        return entry.get("snapshot") if isinstance(entry, dict) else None
+
     items, statuses = [], []
     for area, result in native.items():
-        items.append(render_compare_node(area, result))
-        statuses.append(area_status(result))
+        pre_data = snapshot_data(pre_state, area)
+        post_data = snapshot_data(post_state, area)
+        items.append(render_compare_node(area, result, pre_data=pre_data, post_data=post_data))
+        statuses.append(area_status(result, pre_data, post_data, area))
 
     # Areas that were requested but not compared (no data on one or both sides).
     pre_snap = normalise_checks(pre_state.get("state_snapshot"))
@@ -994,6 +1146,8 @@ pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:Consolas,mon
 table.cfg td{word-break:break-all}
 code{font-family:Consolas,monospace;font-size:12px}
 .old{color:var(--fail)}.new{color:var(--pass)}
+.dir{font-size:12px;font-weight:600;white-space:nowrap;margin-left:6px}
+.dir.increase{color:var(--info)}.dir.drop{color:var(--error)}.dir.no_change{color:var(--muted)}
 .muted{color:var(--muted);margin:6px 0}
 .diffblock{margin:8px 0}.diffblock h4{margin:4px 0;font-size:13px;color:var(--fail)}
 .diffblock.info h4{color:var(--info)}
