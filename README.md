@@ -261,7 +261,7 @@ Comparison options for each area:
 
 | Key | Applies to | Meaning |
 |---|---|---|
-| `count_change_threshold` | Most areas | Fail if more than this percentage of entries were added or removed. |
+| `count_change_threshold` | Most areas | Fail only if more than this percentage of entries were added, removed or changed. When set, this percentage alone decides pass/fail for the area; individual differences within the threshold are still listed in the report as information. |
 | `properties` | Most areas | Keys to include or exclude (`"!key"` excludes). If you list any key **without** `!`, only the listed keys are compared. |
 | `thresholds` | `session_stats` only | Allowed percentage change per metric, e.g. `[{"num-active": 10}]`. **Without this, `session_stats` comparison returns no result.** |
 
@@ -275,6 +275,8 @@ SNAPSHOT_REPORT_CONFIG = {
     "are_routes":    {"count_change_threshold": 5},
 }
 ```
+
+> **Note:** `panos-upgrade-assurance` on its own fails an area when *any* entry is missing, added or changed, even if the change is within `count_change_threshold`. `apply_count_change_policy()` in `pre_post_checks_html.py` changes this: for areas with a threshold, the area's `passed` is set to the count-change result. The library's original verdict is kept in the comparison JSON as `strict_passed`, and the rule used as `pass_fail_basis`. The HTML report applies the same rule to comparison files written before this change.
 
 ### `SNAPSHOT_IGNORE_KEYS`
 
